@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+out/
+sheet*.png
+
+# ★ 个人档案：真值只在本机，不入库（公开仓里只有 profile.md 模板）
+references/profile.local.md
+
+# ★ 本地私密清单：维护者自己的「要禁的具体字符串」，不入库
+tests/banlist.local.txt

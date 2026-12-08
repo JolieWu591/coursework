@@ -1,0 +1,189 @@
+# coursework · 作业/实验全流程（Agent Skill）
+
+把一次性作业固化成一条可重复的流水线：**你只需要说「完成这个实验」，剩下的 Agent 全部做完。**
+
+从接到作业要求 → 自己在工作区认出模板和资料 → 转档 → 补正文 → 自动出图 → 插回文档并配题注 → 按占位词改名 → 给你一份提交清单，**全程不反问**（只在两个地方停下来问你，见下）。
+
+> **配套件：[`pixel-shot`](https://github.com/JolieWu591/pixel-shot)** —— 界面截图渲染引擎。
+> coursework 的实验报告流程**强烈建议配合它用**：终端 / vim / 代码编辑器的截图由它生成，
+> 命令行文字 100% 准确，不会把 `vsftpd` 写成 `vsftpld`。
+
+---
+
+## 面向谁
+
+**主要面向计算机专业的学生。** 原因很实在：这套流程的默认场景就是
+「实验报告模板（docx）+ 终端/代码操作截图」—— 计算机专业的实验课基本都长这样，
+配上 `pixel-shot` 之后整条流水线是闭环的。
+
+**其它专业也能用**（实验报告模板、图表编号、文档排版这些能力是通用的），但效果会弱一些：
+界面截图那块对非计算机专业用处不大，遇到没有模板、需要从零写文档的作业也更吃力。
+
+**欢迎二开。** 不同专业的实验报告结构、章节划分、题注约定都不一样，
+改 `references/` 里的规范和 `SKILL.md` 里的规则表就能适配你自己的课。
+下面「其它专业怎么改」一节写了大致位置。
+
+---
+
+## 安装
+
+### 方法一：skills CLI（推荐）
+
+```bash
+npx skills add JolieWu591/coursework
+```
+
+配套件一起装（**要装**，不然出图那步没有渲染引擎）：
+
+```bash
+npx skills add JolieWu591/pixel-shot
+```
+
+> 安装前可以先看看里面有什么：`npx skills add JolieWu591/coursework --list`
+
+### 方法二：git clone（手动）
+
+把仓库 clone 到你的 agent 的 skills 目录（**目录名按你所用 agent 的说明来**，常见的是 `~/.claude/skills/`）：
+
+
+```bash
+git clone https://github.com/JolieWu591/coursework.git <你的 skills 目录>/coursework
+git clone https://github.com/JolieWu591/pixel-shot.git <你的 skills 目录>/pixel-shot
+```
+
+---
+
+## 首次使用：建一次档
+
+这个 skill 需要知道**你是谁**（姓名、学号、班级、专业、学院、学校），
+因为这些要填进实验报告的封面表，也要把模板文件名里的 `学号-姓名` 换成真实值。
+
+**分两档，来源不同：**
+
+| 谁来填 | 内容 | 怎么来 |
+|---|---|---|
+| **Agent 自己探** | 操作系统、主机名、系统用户名、WSL 发行版与用户名、终端软件、已装工具链 | 跑只读命令探测，比问用户准 |
+| **你填一次** | 姓名、学号、班级、专业、学院、学校 | Agent 一次性问你 6 项，之后**不再问** |
+
+自动完成的方式：
+
+```bash
+# 1 · 探本机环境（Agent 做，只读）
+python scripts/init_profile.py --probe
+
+# 2 · 写身份信息（Agent 问完你之后做）
+python scripts/init_profile.py --name "<姓名>" --student-id "<学号>" --class "<班级>" \
+    --major "<专业>" --college "<学院>" --school "<学校>"
+```
+
+或者无参数跑 `python scripts/init_profile.py` 走交互式，自己填。
+
+**档案存在 `references/profile.local.md`** —— 这份文件**在 `.gitignore` 里，不入库、不外传**。
+仓内的 `references/profile.md` 只是模板，所有人共用一份。
+
+> 不是学生 / 用不到学号班级？那两项留空即可，脚本会跳过，交付物里那项保持原样。
+
+---
+
+## 它会做什么
+
+| 能力 | 说明 |
+|---|---|
+| **自己在工作区认模板** | 打分选出真正的实验报告模板、区分「步骤说明 / 课件 / 数据文件 / 已填好的成品」，**不问你文件在哪** |
+| **老 `.doc` 自动转档** | 用 LibreOffice headless 转成 `.docx`（带独立 profile，避免静默失败），并跑保真度比对 |
+| **按语义分层替换内容** | 模板里的信息区（实验目的/设备环境）**原样不动**，复现区的示例文字**全换成你自己的**，章节小标题保留，题目行保留 |
+| **格式 100% 继承模板** | 插入段落前先快照段落格式、写完还原；封面不会被改坏、不会被拆成两页 |
+| **参数从模板现场推导** | 图宽、题注约定**从当前模板量出来**，不写死上一份作业的数值 |
+| **自动出图并插回** | 加载 `pixel-shot` 出终端/vim/桌面应用截图 → 联表自检 → 插图 → 配规范题注 |
+| **交付物自动改名** | 文件名里的 `学号` `姓名` `班级` `专业` 逐词替换成档案里的真值，其余字符原样保留 |
+| **交付前客观校验** | 表填没填 / 断句残留 / 题注连续且合规 / 封面未跨页 / 图后接题注 / 图宽统一 / 原模板未被动 |
+| **缺环境给三个方案** | ① 不装（用出图模拟）② 装完先留着（默认）③ 装并保留 —— **不替你决定** |
+| **装完先留** | 做完主动问一句「这次满意吗？」，你说满意才清；跨会话可续 |
+
+### 只在两个地方停下来问你
+
+1. **缺环境时** —— 装不装给你三个方案（选择题）
+2. **开工前问一次时间** —— 「材料是哪天发下来的？截止日期是什么时候？」
+   （这两个值是整条截图时间轴的唯一锚点；你主动说了就不问）
+
+其余一律**先按已有信息开工**，把缺的列成清单让你补，不卡在提问上。
+
+---
+
+## 目录结构
+
+```
+coursework/
+├── SKILL.md                      行为规范（Agent 读它执行）
+├── README.md  LICENSE  CHANGELOG.md
+├── references/
+│   ├── profile.md                档案**模板**（所有人共用，无真值）
+│   ├── profile.local.md          ★ 你的档案（**不入库**，建档后自动生成）
+│   └── caption-standard.md       图题注规范（CY/T 171—2019）
+├── scripts/
+│   ├── init_profile.py           建档（--probe 自探本机 / 写身份 / 交互）
+│   ├── docx_fill.py              docx 填充库（模板勘查、插段插图、填表改名）
+│   ├── doc_to_docx.py            .doc → .docx 转档 + 保真度闸门
+│   ├── check_docx.py             交付前客观校验
+│   ├── make_shot_spec.py         从真实运行结果生成截图规格
+│   └── cleanup_pending.py        待删清单（可恢复删除）
+├── specs/（在 pixel-shot 那边）
+└── tests/
+    ├── check_no_pii.py           ★ 个人信息门禁（推之前必跑）
+    └── check_structure.py        结构自检
+```
+
+---
+
+## 依赖
+
+| 依赖 | 用途 | 没有会怎样 |
+|---|---|---|
+| **Python 3.8+** | 跑脚本 | 必需 |
+| **python-docx** | 读写 .docx | 必需（`pip install python-docx`） |
+| **Chrome 或 Edge** | 无头渲染截图 | 出图那步用不了（`pixel-shot` 需要） |
+| **LibreOffice** | `.doc` → `.docx` | 只影响老 `.doc` 模板的转档 |
+
+---
+
+## 其它专业怎么改
+
+几个最常需要动的地方：
+
+| 想改什么 | 改哪儿 |
+|---|---|
+| 实验报告的章节结构不一样 | `SKILL.md` §4.A 步骤 1.5 的**语义分层表**（信息区/复现区/题目行的划分规则） |
+| 题注格式不合规范 | `references/caption-standard.md` + `scripts/check_docx.py` 的题注校验项 |
+| 不用截图，只要文字 | 跳过 `SKILL.md` §4.A 步骤 5（出图），其余流程照走 |
+| 表格封面结构不同 | `scripts/docx_fill.py` 的 `find_cover_blocks` / `cover_geometry` |
+| 交付物命名规则不同 | `scripts/docx_fill.py` 的 `resolve_deliver_name` + 档案里的占位词表 |
+
+改完记得跑一遍门禁：
+
+```bash
+python tests/check_no_pii.py
+python tests/check_structure.py
+```
+
+---
+
+## 已知边界
+
+- **Word COM 的 `SaveAs`/`SaveAs2` 会无限挂死** —— 产出 `.docx` 请直接用 python-docx；`.doc` 走 LibreOffice headless（需带独立 profile）。
+- **孤立媒体部件**：用 python-docx 删掉图片 run 后，旧图片仍留在 docx 包内（不可见、无害，占几百 KB）。要彻底清掉得重写 zip，风险大于收益，一般不动。
+- **模板的分页机制各不相同**（有的靠节分隔、有的靠空段落撑高）—— 所以「封面独占一页」这类做法**不写死**，一切从当前模板推导。
+
+---
+
+## 使用须知
+
+- 这个 skill 帮你**把作业流程自动化**，但**内容与数据的真实性由你负责**。请遵守你所在学校的学术规范。
+- 交付物里的个人信息来自你自己的档案；这些档案**只存在你本机**，不会随仓库外传。
+
+---
+
+## License
+
+MIT — 见 [LICENSE](LICENSE)。欢迎 fork 与二次开发。
+
+作者：[JolieWu591](https://github.com/JolieWu591)

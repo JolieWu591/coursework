@@ -1,0 +1,1656 @@
+# -*- coding: utf-8 -*-
+"""docx_fill —— 通用 docx 填充库。
+
+三个能力：
+  1. survey_workspace()      在当前工作区自行发现「实验报告模板」与「实验资料」
+  2. resolve_deliver_name()  按模板名把占位词覆盖成真实值（其余字符原样保留）
+  3. DocxEditor              按锚点往模板里补正文 / 插图 / 填表，格式 100% 继承模板
+
+关键约定（前几轮实际踩出来的）：
+  * **全程用元素引用 `para._p` 定位，禁止用数字下标** —— 插一段后所有下标都会漂
+  * 克隆格式 = deepcopy 模板段落元素后替换首个 run 的 w:t，**不动 pPr / rPr**
+  * `doc.add_paragraph()` 会挂到文末，必须 `anchor._p.addnext(p._p)` 搬走
+  * 图片宽度按模板既有 inline_shapes 的实测 pt 值对齐，不拍脑袋
+"""
+import copy
+import os
+import re
+import sys
+
+import docx
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Pt
+from docx.text.paragraph import Paragraph
+
+__all__ = [
+    "DocxEditor", "Survey", "survey_workspace", "resolve_deliver_name",
+    "load_profile", "is_profiled", "find_profile_file", "parse_profile_text",
+    "PROFILE_FALLBACK", "PROFILE_FIELDS", "PLACEHOLDER_KEYS",
+    "docx_stats", "word_doc_stats",
+]
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SKILL_DIR = os.path.dirname(_HERE)
+# 仓内模板（无真值，所有人共用）
+_PROFILE_TEMPLATE = os.path.join(_SKILL_DIR, "references", "profile.md")
+# 本机档案（不入库；每个使用者自己填，填完就不再问）
+_PROFILE_LOCAL = os.path.join(_SKILL_DIR, "references", "profile.local.md")
+
+# 档案字段（空 = 未建档）
+PROFILE_FIELDS = ("姓名", "学号", "班级", "专业", "学院", "学校")
+# 占位词 → 档案字段（只这几个参与交付物改名）
+PLACEHOLDER_KEYS = ("学号", "姓名", "班级", "专业")
+
+# 兜底档案：**一律空** —— 档案没建好时不要编造任何人的真值
+PROFILE_FALLBACK = {k: "" for k in PROFILE_FIELDS}
+
+# 档案里代表「还没填」的值
+_EMPTY_VALUES = {"", "（待填写）", "(待填写)", "待填写", "-", "—", "N/A", "n/a", "None"}
+
+LANG_TAGS = ("bash", "ini", "xml", "html", "python", "json", "sql", "conf")
+
+
+# --------------------------------------------------------------- 档案 / 命名
+
+def find_profile_file(path=None):
+    """按查找顺序返回第一个存在的档案文件；都不存在则返回 None。
+
+    查找顺序：
+      1) 显式传入的 path
+      2) 环境变量 $COURSEWORK_PROFILE 指向的文件
+      3) ~/.config/coursework/profile.md
+      4) <skill目录>/references/profile.local.md   ← 本机档案（不入库）
+      5) <skill目录>/references/profile.md           ← 仓内模板（无真值）
+    """
+    if path:
+        return path if os.path.isfile(path) else None
+    cands = []
+    env = os.environ.get("COURSEWORK_PROFILE")
+    if env:
+        cands.append(os.path.expanduser(env))
+    home = os.path.expanduser("~")
+    cands.append(os.path.join(home, ".config", "coursework", "profile.md"))
+    cands.append(_PROFILE_LOCAL)
+    cands.append(_PROFILE_TEMPLATE)
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def _clean_val(v):
+    """去掉 markdown 装饰与「待填写」类占位；空值一律归一成空串。"""
+    v = (v or "").strip()
+    v = v.strip("*").strip()
+    v = v.strip("`").strip()
+    if v in _EMPTY_VALUES:
+        return ""
+    return v
+
+
+def parse_profile_text(txt):
+    """从档案文件正文解析字段 → {字段: 值}（未填的字段不出现在结果里）。"""
+    prof = {}
+    # 占位词替换表：| `学号` | `<学号>` |
+    for m in re.finditer(r"^\|\s*`([^`]+)`\s*\|\s*`?([^`|]*)`?\s*\|\s*$", txt, re.M):
+        k, v = _clean_val(m.group(1)), _clean_val(m.group(2))
+        if k in PLACEHOLDER_KEYS and v:
+            prof[k] = v
+    # 身份档案表：| 姓名 | **某姓名** |
+    for m in re.finditer(r"^\|\s*([^|`*][^|]*?)\s*\|\s*\**\s*([^|]*?)\s*\**\s*\|\s*$", txt, re.M):
+        k, v = _clean_val(m.group(1)), _clean_val(m.group(2))
+        if k in PROFILE_FIELDS and v and k not in prof:
+            prof[k] = v
+    return prof
+
+
+def load_profile(path=None):
+    """读档案；读不到或没建档 → 空档案（各字段为空串）。"""
+    prof = dict(PROFILE_FALLBACK)
+    p = find_profile_file(path)
+    if not p:
+        return prof
+    try:
+        txt = open(p, encoding="utf-8").read()
+    except Exception:
+        return prof
+    prof.update(parse_profile_text(txt))
+    return prof
+
+
+def is_profiled(profile=None):
+    """档案是否已建（至少填了姓名或学号）。"""
+    prof = profile if profile is not None else load_profile()
+    return bool(prof.get("姓名") or prof.get("学号"))
+
+
+def resolve_deliver_name(name, ext=None, profile=None):
+    """把文件名里的占位词逐词替换成真实值，其余字符原样保留。
+
+    例：'2026秋-...-实验报告(学号-姓名）.doc' -> '2026秋-...-实验报告(<学号>-<姓名>）.docx'
+    · 不解析括号；连接符（- _ / 空格）天然保留
+    · 文件名里没有占位词 -> 原样返回（调用方负责在汇报里说明）
+    · 档案没填的字段 → **跳过替换**（绝不把占位词删成空串）
+    """
+    prof = profile if profile is not None else load_profile()
+    stem, dot, old_ext = name.rpartition(".")
+    if not dot:
+        stem, old_ext = name, ""
+    for k in PLACEHOLDER_KEYS:
+        v = prof.get(k) or ""
+        if v:
+            stem = stem.replace(k, v)
+    new_ext = ext if ext else (("." + old_ext) if old_ext else "")
+    return stem + new_ext
+
+
+# --------------------------------------------------------------- docx 统计
+
+def docx_stats(path):
+    """从一个 .docx 读出可与 Word 比对的统计量。"""
+    d = docx.Document(path)
+    xml = d.element.body
+    inline = len(xml.findall(".//" + qn("wp:inline")))
+    anchor = len(xml.findall(".//" + qn("wp:anchor")))
+    page_br = sum(1 for b in xml.iter(qn("w:br")) if b.get(qn("w:type")) == "page")
+    txbx = len(list(xml.iter(qn("w:txbxContent"))))
+    # body 里非表格的非空段落数（与 Word 的「不在表格内的段落」同口径）
+    body_paras = 0
+    for p in d.paragraphs:
+        if p.text.strip():
+            body_paras += 1
+    tbl_chars = 0
+    tbl_shape = []
+    for t in d.tables:
+        tbl_shape.append([len(t.rows), len(t.columns)])
+        for row in t.rows:
+            seen = set()
+            for c in row.cells:
+                if id(c._tc) in seen:
+                    continue
+                seen.add(id(c._tc))
+                tbl_chars += len(re.sub(r"\s", "", c.text))
+    total_chars = 0
+    for p in d.paragraphs:
+        total_chars += len(re.sub(r"\s", "", p.text))
+    total_chars += tbl_chars
+    return {
+        "tables": len(d.tables),
+        "inline_shapes": inline,
+        "floating_shapes": anchor,
+        "textboxes": txbx // 2,
+        "sections": len(list(xml.iter(qn("w:sectPr")))),
+        "page_breaks": page_br,
+        "body_nonempty_paras": body_paras,
+        "table_nonspace_chars": tbl_chars,
+        "total_nonspace_chars": total_chars,
+        "table_shape": tbl_shape,
+    }
+
+
+# --------------------------------------------------------------- Word 只读统计
+
+_PS1 = r'''
+$ErrorActionPreference = "Stop"
+$p = $args[0]
+$w = New-Object -ComObject Word.Application
+$w.Visible = $false
+$w.DisplayAlerts = 0
+$doc = $w.Documents.Open($p, $false, $true)
+# 控制字符类用【单引号】正则：.NET 引擎自己解析 \x07 \x01；
+# PowerShell 双引号里 `x07 不是转义，会把字面的 x/0/7 也剥掉（踩过）。
+# \x07 = 单元格/行尾标记，\x01 = 内嵌图锚点；空白也要剥（与 python-docx 侧同口径）
+$strip = '[\r\a\v\f\n\x07\x01]'
+$bodyParas = 0
+foreach ($pp in $doc.Paragraphs) {
+  if (-not $pp.Range.Information(12)) {
+    $tx = (($pp.Range.Text -replace $strip, '') -replace '\s', '')
+    if ($tx.Length -gt 0) { $bodyParas++ }
+  }
+}
+$tblChars = 0
+foreach ($t in $doc.Tables) {
+  $tx = (($t.Range.Text -replace $strip, '') -replace '\s', '')
+  $tblChars += $tx.Length
+}
+$all = (($doc.Content.Text -replace $strip, '') -replace '\s', '')
+$rawText = $doc.Content.Text
+$out = [ordered]@{
+  paragraphs   = $doc.Paragraphs.Count
+  tables       = $doc.Tables.Count
+  inlineShapes = $doc.InlineShapes.Count
+  shapes       = $doc.Shapes.Count
+  sections     = $doc.Sections.Count
+  pages        = $doc.ComputeStatistics(2)
+  words        = $doc.ComputeStatistics(0)
+  body_nonempty_paras = $bodyParas
+  table_nonspace_chars = $tblChars
+  total_nonspace_chars = $all.Length
+  text = $rawText.Substring(0, [Math]::Min(8000, $rawText.Length))
+}
+$doc.Close(0)
+$w.Quit()
+$out | ConvertTo-Json -Compress
+'''
+
+
+def word_doc_stats(path, timeout=180):
+    """用 Word COM **只读**读 .doc 的统计量（本机 SaveAs 会挂死，只读是安全的）。
+
+    没有 Word / COM 不可用时返回 None（调用方降级为「仅比 .docx 侧」）。
+    """
+    import subprocess
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="docstats_")
+    ps1 = os.path.join(tmp, "read.ps1")
+    with open(ps1, "w", encoding="ascii", errors="replace") as f:
+        f.write(_PS1)
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
+             "-File", ps1, path],
+            capture_output=True, timeout=timeout)
+        out = (r.stdout or b"").decode("utf-8", "ignore").strip()
+        if not out:
+            return None
+        import json
+        return json.loads(out[out.index("{"):])
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------- 工作区自探索
+
+class Survey(object):
+    def __init__(self):
+        self.root = None
+        self.template = None
+        self.candidates = []      # [{path, score, reasons, filled}]
+        self.materials = {"steps": [], "slides": [], "data": [], "done": [], "other": []}
+        self.notes = []
+
+    def __repr__(self):
+        return ("<Survey root=%s template=%s candidates=%d materials=%s>"
+                % (self.root, self.template, len(self.candidates), self.materials))
+
+
+def _norm(s):
+    return re.sub(r"[\s\u3000]+", "", s or "")
+
+
+def _score_docx(path):
+    """给一个 .docx 打分（判据见 coursework SKILL.md §0.6）。"""
+    reasons, score = [], 0
+    try:
+        d = docx.Document(path)
+    except Exception as e:
+        return -99, ["读取失败: %s" % e], True
+    texts = [p.text for p in d.paragraphs]
+    whole = "\n".join(texts)
+    base = os.path.basename(path)
+    if "实验报告" in base or "报告" in base:
+        score += 2
+        reasons.append("文件名含「实验报告」+2")
+    if ("实 验 报 告" in whole or "实  验  报  告" in whole) and "一、实验目的" in whole \
+            and "五、实验总结" in whole:
+        score += 5
+        reasons.append("正文骨架齐全 +5")
+    labels = 0
+    empty = 0
+    total = 0
+    for t in d.tables:
+        for row in t.rows:
+            seen = set()
+            for c in row.cells:
+                if id(c._tc) in seen:
+                    continue
+                seen.add(id(c._tc))
+                tx = c.text.strip()
+                total += 1
+                if tx:
+                    empty += 0
+                else:
+                    empty += 1
+                for lab in ("姓名", "学号", "班级", "专业"):
+                    if lab in _norm(tx) and tx.rstrip("：:").strip() == lab:
+                        labels += 1
+                        break
+    if labels:
+        score += 3
+        reasons.append("表格含占位标签 +3")
+    filled = (total > 0 and empty == 0)
+    if total > 0 and empty > 0:
+        score += 2
+        reasons.append("存在未填占位 +2")
+    if filled:
+        score -= 5
+        reasons.append("已填好（成品）−5")
+    return score, reasons, filled
+
+
+def _score_doc(path, profile=None):
+    """给一个 .doc 打分：文件名 + Word COM 只读探测骨架与占位。"""
+    reasons, score = [], 0
+    base = os.path.basename(path)
+    if "实验报告" in base or "报告" in base:
+        score += 2
+        reasons.append("文件名含「实验报告」+2")
+    st = word_doc_stats(path)
+    if not st:
+        reasons.append("（Word COM 不可用，只按文件名判）")
+        return score, reasons, False
+    txt = st.get("text", "") or ""
+    n = _norm(txt)
+    if "实验报告" in n and "一、实验目的" in n and "五、实验总结" in n:
+        score += 5
+        reasons.append("正文骨架齐全 +5")
+    labels = sum(1 for lab in ("姓名", "学号", "班级", "专业") if lab in n)
+    if labels:
+        score += 3
+        reasons.append("表格含占位标签 +3")
+    # 成品判定：**用档案里的值**判（不写死任何人的真值）
+    prof = profile if profile is not None else load_profile()
+    marks = [prof.get("姓名", ""), prof.get("学号", "")] if prof else []
+    marks = [m for m in marks if m]
+    if marks:
+        filled = any(m in txt for m in marks)
+    else:
+        # 没建档 → 退化判据：正文里还有占位标签就是没填
+        filled = not any(lab in n for lab in ("姓　名", "学　号", "姓 名", "学 号"))
+    if filled:
+        score -= 5
+        reasons.append("已填好（成品）−5")
+    else:
+        score += 2
+        reasons.append("存在未填占位 +2")
+    return score, reasons, filled
+
+
+def survey_workspace(root=None, profile=None):
+    """扫描工作区，自己认出实验报告模板与实验资料。root 缺省 = 当前工作目录。"""
+    root = os.path.abspath(root or os.getcwd())
+    prof = profile if profile is not None else load_profile()
+    sv = Survey()
+    sv.root = root
+    skip_dirs = {"__pycache__", "node_modules", ".git", "截图", "out", "assets"}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+        for fn in filenames:
+            p = os.path.join(dirpath, fn)
+            low = fn.lower()
+            if low.endswith(".docx"):
+                score, reasons, filled = _score_docx(p)
+                sv.candidates.append({"path": p, "score": score,
+                                      "reasons": reasons, "filled": filled})
+                if filled:
+                    sv.materials["done"].append(p)
+                elif re.match(r"^实验[一二三四五六七八九十\d]", fn):
+                    sv.materials["steps"].append(p)
+            elif low.endswith(".doc"):
+                score, reasons, filled = _score_doc(p, profile=prof)
+                sv.candidates.append({"path": p, "score": score,
+                                      "reasons": reasons, "filled": filled})
+                if filled:
+                    sv.materials["done"].append(p)
+            elif low.endswith(".pptx"):
+                sv.materials["slides"].append(p)
+            elif low.endswith((".json", ".csv", ".txt", ".dat", ".xml")):
+                sv.materials["data"].append(p)
+            elif low.endswith((".png", ".jpg", ".jpeg")):
+                pass
+            else:
+                sv.materials["other"].append(p)
+    if sv.candidates:
+        best = max(sv.candidates, key=lambda c: c["score"])
+        if best["score"] > 0:
+            sv.template = best["path"]
+    sv.candidates.sort(key=lambda c: -c["score"])
+    return sv
+
+
+# --------------------------------------------------------------- DocxEditor
+
+class DocxEditor(object):
+    """按锚点往模板里补内容的编辑器。"""
+
+    def __init__(self, path):
+        self.path = path
+        self.doc = docx.Document(path)
+        self._models = None
+
+    # ---- 格式模型自动学习 ----
+    @property
+    def models(self):
+        if self._models is None:
+            self._models = self._learn_models()
+        return self._models
+
+    def _learn_models(self):
+        m = {}
+        paras = self.doc.paragraphs
+        # lang：正文恰好等于某个语言标签
+        for i, p in enumerate(paras):
+            t = p.text.strip().lower()
+            if t in LANG_TAGS:
+                m["lang"] = p
+                for j in range(i + 1, min(i + 4, len(paras))):
+                    if paras[j].text.strip():
+                        m["code"] = paras[j]
+                        break
+                break
+        # title：加粗且字号 >= 13
+        for p in paras:
+            if not p.runs:
+                continue
+            sz = p.runs[0].font.size
+            bold = any(r.font.bold is True for r in p.runs)
+            if bold and sz is not None and sz.pt >= 13:
+                m["title"] = p
+                break
+        # body：字号 12 且非加粗，且不是 lang/code
+        for i, p in enumerate(paras):
+            if not p.runs:
+                continue
+            sz = p.runs[0].font.size
+            bold = any(r.font.bold is True for r in p.runs)
+            if sz is not None and abs(sz.pt - 12) < 0.01 and not bold \
+                    and p is not m.get("lang") and p is not m.get("code") \
+                    and p.text.strip():
+                m["body"] = p
+                break
+        # caption：居中且以「图」开头
+        for p in paras:
+            if p.alignment == WD_ALIGN_PARAGRAPH.CENTER and p.text.strip().startswith("图"):
+                m["caption"] = p
+                break
+        if "caption" not in m:
+            for p in paras:
+                if p.alignment == WD_ALIGN_PARAGRAPH.CENTER and 0 < len(p.text.strip()) < 50:
+                    m["caption"] = p
+                    break
+        # image：第一个含 drawing 的段落
+        for p in paras:
+            if p._p.findall(".//" + qn("w:drawing")):
+                m["image"] = p
+                break
+        return m
+
+    def require(self, key):
+        if key not in self.models:
+            raise KeyError("模板里找不到「%s」格式基准段（可能是模板结构不同）" % key)
+        return self.models[key]
+
+    # ---- 定位 ----
+    def find(self, text, start=0, exact=True):
+        for i in range(start, len(self.doc.paragraphs)):
+            t = self.doc.paragraphs[i].text.strip()
+            if (t == text) if exact else (text in t):
+                return self.doc.paragraphs[i]
+        raise KeyError("找不到段落: %r" % text)
+
+    # ---- 填表 ----
+    @staticmethod
+    def _set_cell(cell, value):
+        """写单元格文字，★ 还原原段落格式。
+
+        ★ 为什么不能只改 run 文字：模板的封面表单元格段落是 SpaceAfter=0（紧排），
+          只改 run 会让它回落到 Normal 样式的 after=8pt → 6 行累计 +48pt
+          → 封面表变高 →「学院+日期」被顶到下一页 → 封面被拆成两页。
+          ⇒ 写完文字后，把 SpaceBefore/SpaceAfter/LineSpacingRule/LineSpacing/
+            Alignment **显式还原成写之前的值**。
+          ★ 字体/字号实测本来就没被破坏（run 替换保留了 rPr），
+            但为稳妥，连字体族/字号也一并快照还原。
+        """
+        para = cell.paragraphs[0]
+        snap = snapshot_para_format(para)
+        if para.runs:
+            para.runs[0].text = value
+            for r in para.runs[1:]:
+                r.text = ""
+        else:
+            para.add_run(value)
+        restore_para_format(para, snap)
+
+    def fill_table(self, ti, mapping):
+        """mapping: {行号: {列号: 值}}"""
+        t = self.doc.tables[ti]
+        for r, cols in mapping.items():
+            for c, v in cols.items():
+                self._set_cell(t.cell(r, c), v)
+
+    def fill_table_by_labels(self, ti, labels):
+        """labels: {'姓名': '<姓名>', ...} —— 找到标签所在行，把值写进同一行右侧的单元格。"""
+        t = self.doc.tables[ti]
+        norm = {k: _norm(k) for k in labels}
+        for row in t.rows:
+            seen = set()
+            cells = []
+            for c in row.cells:
+                if id(c._tc) in seen:
+                    continue
+                seen.add(id(c._tc))
+                cells.append(c)
+            if len(cells) < 2:
+                continue
+            head = _norm(cells[0].text).rstrip("：:")
+            for k, v in labels.items():
+                if head == norm[k]:
+                    self._set_cell(cells[1], v)
+                    break
+
+    # ---- 插段 ----
+    def _clone(self, model, text):
+        el = copy.deepcopy(model._p)
+        runs = el.findall(qn("w:r"))
+        if not runs:
+            r = OxmlElement("w:r")
+            el.append(r)
+            runs = [r]
+        for extra in runs[1:]:
+            el.remove(extra)
+        r = runs[0]
+        for t in r.findall(qn("w:t")):
+            r.remove(t)
+        for br in r.findall(qn("w:br")):
+            r.remove(br)
+        for dr in r.findall(qn("w:drawing")):
+            r.remove(dr)
+        t = OxmlElement("w:t")
+        t.set(qn("xml:space"), "preserve")
+        t.text = text
+        r.append(t)
+        return el
+
+    def _new_pic_para(self, img_path, width_pt=380.0, align_center=True):
+        p = self.doc.add_paragraph()      # 先挂到文末
+        if align_center:
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p.add_run().add_picture(img_path, width=Pt(width_pt))
+        return p._p
+
+    def _build(self, items):
+        """items DSL -> 段落元素列表。"""
+        out = []
+        for it in items:
+            k = it[0]
+            if k == "h":
+                out.append(self._clone(self.require("title"), it[1]))
+            elif k == "p":
+                out.append(self._clone(self.require("body"), it[1]))
+            elif k == "lang":
+                out.append(self._clone(self.require("lang"), it[1]))
+            elif k == "code":
+                out.append(self._clone(self.require("code"), it[1]))
+            elif k == "cap":
+                out.append(self._clone(self.require("caption"), it[1]))
+            elif k == "img":
+                out.append(self._new_pic_para(it[1]))
+                if len(it) > 2 and it[2]:
+                    out.append(self._clone(self.require("caption"), it[2]))
+            else:
+                raise ValueError("未知 item 类型: %r" % (it,))
+        return out
+
+    @staticmethod
+    def _chain(anchor_el, els):
+        cur = anchor_el
+        for el in els:
+            cur.addnext(el)
+            cur = el
+        return cur
+
+    def insert_after(self, anchor, items):
+        return self._chain(anchor._p, self._build(items))
+
+    def insert_before(self, anchor, items):
+        els = self._build(items)
+        prev = anchor._p.getprevious()
+        if prev is None:
+            for el in els:
+                anchor._p.addprevious(el)
+        else:
+            self._chain(prev, els)
+        return anchor
+
+    # ---- 改图 / 改字 ----
+    def replace_image(self, para, img_path, width_pt=None):
+        """把某段里已有的图换成新图（位置不变）。
+
+        ★ width_pt 缺省 = **None**，不再静默用 380：
+          不传宽度就调用 derive_content_width(doc) 现算（按模板推导），
+          推不出来才报错 —— 免得又拍一个脑袋数字上去。
+        """
+        if width_pt is None:
+            width_pt = derive_content_width(self.doc)
+            if width_pt is None:
+                raise ValueError(
+                    "replace_image 需要显式给 width_pt：无法从模板推导内容图宽度")
+        for r in list(para._p.findall(qn("w:r"))):
+            para._p.remove(r)
+        p = Paragraph(para._p, self.doc._body)
+        p.add_run().add_picture(img_path, width=Pt(width_pt))
+        return para
+
+    def set_text(self, para, text):
+        """改写一个已有段落的文字，★ 还原原段落格式（见 _set_cell 的说明）。"""
+        snap = snapshot_para_format(para)
+        runs = para._p.findall(qn("w:r"))
+        if not runs:
+            para.add_run(text)
+            restore_para_format(para, snap)
+            return
+        for extra in runs[1:]:
+            para._p.remove(extra)
+        r = runs[0]
+        for t in r.findall(qn("w:t")):
+            r.remove(t)
+        t = OxmlElement("w:t")
+        t.set(qn("xml:space"), "preserve")
+        t.text = text
+        r.append(t)
+        restore_para_format(para, snap)
+
+    # ---- 常用宽度 ----
+    def typical_image_width_pt(self):
+        """★ 不再兜底 380 —— 一律从模板推导（见 derive_content_width）。"""
+        w = derive_content_width(self.doc)
+        if w is None:
+            raise ValueError("无法从模板推导内容图宽度，请显式指定")
+        return w
+
+    def save(self, path=None):
+        self.doc.save(path or self.path)
+        return path or self.path
+
+
+# ===========================================================================
+# 模板勘查：定位 / 分层 / 格式推导
+#
+# ★ 这几块的共同动机：**不许写死、不许抄上一份**。
+#   · 同名段落很多（多个实验都有「（1）源代码」「截图1」）→ 一次收齐元素引用，
+#     删段落后序号会漂（B1/B2）；doc.paragraphs 每次返回新对象不能按身份比（B3）。
+#   · 图宽、题注格式各模板不同 → 从**当前模板**推导，别拿上一次的值套。
+# ===========================================================================
+
+import statistics  # noqa: E402
+
+# ===========================================================================
+# 段落格式快照 / 还原
+#
+# ★ 根因修复：改写已有段落时**必须还原原段落格式**。
+#   只改 run 文字会让段落回落到 Normal 样式的默认段后距（8pt），
+#   模板里精心排好的封面表（SpaceAfter=0 紧排）会被撑高 100pt，
+#   「学院 + 日期」被顶到下一页 —— 封面被拆成两页。
+# ===========================================================================
+
+# 要快照/还原的段落级属性
+_PARA_FORMAT_KEYS = ("space_before", "space_after", "line_spacing",
+                     "line_spacing_rule", "alignment")
+
+# 代码段常用等宽字体
+CODE_FONTS = ("consolas", "courier new", "courier", "lucida console",
+              "source code pro", "menlo", "monaco")
+
+
+def snapshot_para_format(para):
+    """记下段落的排版属性（写完文字后要还原的就是这些）。
+
+    返回的 dict 可直接交给 restore_para_format()。
+    """
+    pf = para.paragraph_format
+    snap = {}
+    for k in _PARA_FORMAT_KEYS:
+        try:
+            snap[k] = getattr(pf, k)
+        except Exception:
+            snap[k] = None
+    return snap
+
+
+def restore_para_format(para, snap):
+    """把段落排版属性还原回去。
+
+    ★ 只还原**有值**的项（None = 原段落本来就没设，别去写 None 把它改坏）。
+    """
+    pf = para.paragraph_format
+    for k, v in snap.items():
+        if v is None:
+            continue
+        try:
+            setattr(pf, k, v)
+        except Exception:
+            pass
+
+
+# 大标题的多种写法（各模板不同，必须都认）
+# ★ 只认**中文数字**开头（"一、" / "五." / "第三大点"）——
+#   阿拉伯数字开头的（"1.阅读实验内容和要求。"）是**列表项**，不是大标题。
+HEADING_PATTERNS = [
+    re.compile(r"^\s*第\s*([一二三四五六七八九十]+)\s*大\s*点"),   # 第一大点
+    re.compile(r"^\s*第\s*([一二三四五六七八九十]+)\s*章"),        # 第一章
+    re.compile(r"^\s*([一二三四五六七八九十]+)\s*[、\.．]\s*\S"),   # 一、 / 五.
+]
+
+# 题目行（老师出的题目，**保留**）
+TITLE_LINE_RE = re.compile(r"^\s*(题目\s*\d+|\d+\s*[.．、]\s*题目\s*\d+)")
+
+# 语义角色关键词（按语义归类，**不按序号**）
+INFO_KEYWORDS = ("实验目的", "实验内容", "实验设备", "实验环境", "软件环境",
+                 "实验操作步骤", "实验步骤", "操作步骤", "实验原理", "实验要求",
+                 "预习", "实验器材", "仪器设备")
+REPRODUCE_KEYWORDS = ("实验过程", "实验结果", "结果分析", "实验总结", "结果及分析",
+                      "过程及结果", "总结", "分析与总结", "实验数据", "数据处理")
+
+# 题注正则：★ 点与横杠**国标并列等价**，两种都认；且**必须有说明**
+CAPTION_RE = re.compile(r"^\s*图\s*(\d+)\s*[.．\-–—]\s*(\d+)\s*(\S.*)$")
+CAPTION_SIMPLE_RE = re.compile(r"^\s*图\s*(\d+)\s*(\S.*)$")
+# 占位符坑（红色待填，不是格式规范）
+PLACEHOLDER_RE = re.compile(
+    r"^\s*(截图\s*\d+|图\s*\d+\s*$|"
+    r"(?:\.{2,}\s*){1,3}"          # ... / ... ... / ......
+    r"|…+)\s*$")
+
+
+def collect_named(doc, text):
+    """一次收齐所有文本等于 text 的段落的**元素引用**（按文档顺序）。
+
+    ★ 为什么必须一次收齐：替换操作会**删掉**占位段，
+      删完再去找「第 N 个」，序号已经前移 —— 会把实验二的内容插进实验一（B1/B2）。
+    ★ 为什么返回元素而不是 Paragraph：doc.paragraphs 每次调用都返回**新对象**，
+      按身份比较（list.index）必失败（B3）。
+    """
+    return [p._p for p in doc.paragraphs if p.text.strip() == text]
+
+
+def scan_headings(doc):
+    """扫出所有大标题，返回 [(段落下标, 标题原文, 序号, 匹配到的模式)]。
+
+    兼容多种写法：`一、` / `五.` / `第一大点` / `第一章`。
+    ★ 排除**列表项**（"1.阅读实验内容和要求。"）—— 那是正文里的条目，不是大标题；
+      判据：标题不以句末标点收尾。
+    """
+    out = []
+    for i, p in enumerate(doc.paragraphs):
+        t = p.text.strip()
+        if not t or len(t) > 40:
+            continue
+        if t.endswith(("。", "；", "，", ",", "：", ":")):
+            continue          # 句子/列表项，不是标题
+        for pat in HEADING_PATTERNS:
+            m = pat.match(t)
+            if m:
+                out.append((i, t, m.group(1), pat.pattern))
+                break
+    return out
+
+
+def scan_title_lines(doc):
+    """扫出所有**题目行**（老师出的题目，保留）。返回 [(下标, 原文)]。"""
+    out = []
+    for i, p in enumerate(doc.paragraphs):
+        t = p.text.strip()
+        if TITLE_LINE_RE.match(t):
+            out.append((i, t))
+    return out
+
+
+def classify_sections(headings):
+    """按**语义**把大标题归成 info（信息区）/ reproduce（复现区）。
+
+    返回 {标题文本: (角色, 命中依据)}。
+    ★ 归类不出来就不归类（返回 unknown），由调用方走保守策略 ——
+      不硬猜、不按序号套。
+    """
+    out = {}
+    for _idx, text, _num, _pat in headings:
+        role, why = "unknown", ""
+        for kw in INFO_KEYWORDS:
+            if kw in text:
+                role, why = "info", kw
+                break
+        if role == "unknown":
+            for kw in REPRODUCE_KEYWORDS:
+                if kw in text:
+                    role, why = "reproduce", kw
+                    break
+        out[text] = (role, why)
+    return out
+
+
+def _drawing_rid(dr):
+    """drawing 元素 → r:embed 的 rid。"""
+    blip = dr.find(".//" + qn("a:blip"))
+    if blip is None:
+        return None
+    return blip.get(qn("r:embed"))
+
+
+def _drawing_media(doc, dr):
+    """这个 drawing 指向的 media 文件名（取不到 → None）。"""
+    rid = _drawing_rid(dr)
+    if not rid:
+        return None
+    try:
+        return str(doc.part.rels[rid].target_ref)
+    except Exception:
+        return None
+
+
+def _drawing_entries(doc):
+    """按**文档顺序**列出所有图片。
+
+    返回 [{"para": 段落下标, "w": 宽pt, "h": 高pt, "media": media 文件名,
+            "decor": bool}]
+
+    ★ 为什么不用 doc.inline_shapes 的下标去配段落：
+      inline_shapes 只数 wp:inline（嵌入式），而段落里的 drawing 可能是
+      wp:anchor（浮动）—— 两者数量对不上，下标会串位
+      （实测：Linux 成品 44 个 drawing，但 inline_shapes 只有 43 个）。
+      ⇒ 一律**从段落里的 drawing 元素直接读**，顺序天然一致。
+    """
+    # media 复用统计（★ 按 media 文件算，不按 rid —— 同一个校徽文件
+    #   被引用 4 次时是 4 个不同 rid，但都指向同一个 media）
+    used = {}
+    sizes = {}
+    for p in doc.paragraphs:
+        for dr in p._p.findall(".//" + qn("w:drawing")):
+            target = _drawing_media(doc, dr)
+            if target is None:
+                continue
+            used[target] = used.get(target, 0) + 1
+            ext = dr.find(".//" + qn("wp:extent"))
+            if ext is not None:
+                cx = int(ext.get("cx") or 0)
+                cy = int(ext.get("cy") or 0)
+                sizes.setdefault(target, set()).add(
+                    (round(cx / 12700.0, 1), round(cy / 12700.0, 1)))
+
+    out = []
+    for i, p in enumerate(doc.paragraphs):
+        for dr in p._p.findall(".//" + qn("w:drawing")):
+            ext = dr.find(".//" + qn("wp:extent"))
+            w = h = 0.0
+            if ext is not None:
+                w = int(ext.get("cx") or 0) / 12700.0
+                h = int(ext.get("cy") or 0) / 12700.0
+            target = _drawing_media(doc, dr)
+            decor = bool(target
+                         and used.get(target, 0) >= 3
+                         and len(sizes.get(target, ())) == 1)
+            # ★ media 为 None = 不是位图（是形状/文本框那类 drawing），
+            #   不是"内容图"，也不该要求题注。
+            is_picture = target is not None
+            out.append({"para": i, "w": w, "h": h,
+                        "media": target, "decor": decor,
+                        "picture": is_picture})
+    return out
+
+
+def is_decorative_media(doc):
+    """返回「装饰图用的 media 文件名」集合。
+
+    ★ 用 media 文件名而不是下标来标记装饰图 ——
+      下标会因为取不到 rid 的 drawing（形状/文本框）而错位，
+      判据是「同一个 media 文件被引用 ≥3 次且尺寸完全一致」。
+    """
+    used = {}
+    sizes = {}
+    for p in doc.paragraphs:
+        for dr in p._p.findall(".//" + qn("w:drawing")):
+            target = _drawing_media(doc, dr)
+            if target is None:
+                continue
+            used[target] = used.get(target, 0) + 1
+            ext = dr.find(".//" + qn("wp:extent"))
+            if ext is not None:
+                sizes.setdefault(target, set()).add(
+                    (round(int(ext.get("cx") or 0) / 12700.0, 1),
+                     round(int(ext.get("cy") or 0) / 12700.0, 1)))
+    return {m for m, n in used.items()
+            if n >= 3 and len(sizes.get(m, ())) == 1}
+
+
+def find_decorative_images(doc):
+    """识别封面装饰图（校徽/院徽/logo）—— 这些**不动**，也不计入内容图宽度统计。
+
+    ★ 判据的关键：复用统计要按 **media 文件**（target）算，**不能按 rid 算** ——
+      同一个校徽文件被引用 4 次时，docx 里是 4 个不同的 rid（rId2/rId3/rId4/rId5），
+      但它们全都指向 `media/image1.jpeg`。按 rid 统计永远得 1，会一个都认不出来。
+    判据：
+      · 同一个 **media 文件**被引用 **≥3 次**
+      · 这些实例的**宽高完全一致**（同一张图缩放出来的）
+    ★ 内容图各是各的 media 文件（复用次数通常 1~2），不会被误判。
+    ★ 不要用「位置靠前」—— 校徽出现在**每个实验的封面**上，不只第一页。
+
+    返回：装饰图 media 文件名集合（**不是下标** —— 下标会因取不到 rid 的
+    drawing 而错位；要按图判断请用 _drawing_entries() 里的 decor 标记）。
+    """
+    return is_decorative_media(doc)
+
+
+def derive_content_width(doc):
+    """从**当前模板**推导内容图宽度（pt）。
+
+    规则：
+      · 有内容图（排除装饰图）→ 取它们宽度的**中位数**
+        （老师自己插的图宽往往不统一 —— Linux 模板是 382/394/372）
+      · 没有内容图（只有校徽这类装饰图）→ 用**版心宽** × 0.78 推
+        （版心宽 = 页宽 − 左右边距）
+    ★ 不写死任何具体数字 —— 换个模板自动跟着变。
+    """
+    # ★ 只统计**位图**：media 为 None 的是形状/文本框那类 drawing（宽 128.7 等），
+    #   它们不是内容图，混进来会把中位数算歪。
+    widths = [e["w"] for e in _drawing_entries(doc)
+              if not e["decor"] and e.get("picture") and e["w"] > 0]
+    if widths:
+        return statistics.median(widths)
+
+    sec = doc.sections[0]
+    content_w = sec.page_width.pt - sec.left_margin.pt - sec.right_margin.pt
+    if content_w <= 0:
+        return None
+    return content_w * 0.78
+
+
+def detect_caption_convention(doc):
+    """探测模板里的**真题注样例**，得出题注约定。
+
+    返回 dict：
+      {"found": bool,          # 有没有找到合规样例
+       "separator": "-"|".",   # 分隔符（点/横杠，**国标并列等价**）
+       "grouped": bool,        # 是否分章编号（两段数字）
+       "style_el": <w:p 元素> # 样例段（用来克隆格式），无则 None}
+
+    ★ 只认「图 + 编号 + 说明」的真题注；
+      模板里的 `截图1` / `... ...` 是**红色占位符坑**，**不算样例**（B11）。
+    """
+    for p in doc.paragraphs:
+        t = p.text.strip()
+        if not t or PLACEHOLDER_RE.match(t):
+            continue
+        m = CAPTION_RE.match(t)
+        if m:
+            sep = "." if m.group(0).strip()[len("图"):].strip()[0] in ".．" else "-"
+            return {"found": True, "separator": sep, "grouped": True,
+                    "style_el": p._p, "sample": t}
+        m2 = CAPTION_SIMPLE_RE.match(t)
+        if m2:
+            return {"found": True, "separator": "-", "grouped": False,
+                    "style_el": p._p, "sample": t}
+    return {"found": False, "separator": "-", "grouped": True,
+            "style_el": None, "sample": None}
+
+
+def build_caption(conv, group, seq, title, base_size_pt=12.0):
+    """按探测到的约定生成规范题注文字。
+
+    题注规范（CY/T 171—2019）：「图 + 编号 + 说明」，图下居中、字号小于正文。
+    ★ 分隔符点/横杠**国标并列等价** —— 这里跟随模板样例；
+      没有样例时用横杠（**不设硬偏好**），全文统一即可。
+    """
+    if conv.get("grouped", True):
+        sep = conv.get("separator", "-")
+        num = "图%d%s%d" % (group, sep, seq)
+    else:
+        num = "图%d" % seq
+    return "%s %s" % (num, title)
+
+
+def set_run_color_black(run):
+    """把 run 的颜色去掉（继承默认色=黑）。
+
+    ★ 模板里很多待填内容是**红色**（作者的「待填」标记）；
+      填完不转黑，交上去还是一片红。
+    """
+    rPr = run._r.get_or_add_rPr()
+    for c in rPr.findall(qn("w:color")):
+        rPr.remove(c)
+
+
+def clear_first_line_indent(p):
+    """去掉段落的首行缩进 + 左对齐（代码段用）。
+
+    ★ 模板的代码占位段带 `firstLineChars=200`（首行缩进 2 字符），
+      直接填进去会让 Python 缩进层级错乱、长行被折断。
+    """
+    pPr = p._p.get_or_add_pPr()
+    for ind in pPr.findall(qn("w:ind")):
+        pPr.remove(ind)
+    ind = OxmlElement("w:ind")
+    ind.set(qn("w:firstLineChars"), "0")
+    ind.set(qn("w:firstLine"), "0")
+    ind.set(qn("w:startChars"), "0")
+    ind.set(qn("w:start"), "0")
+    pPr.append(ind)
+    for jc in pPr.findall(qn("w:jc")):
+        pPr.remove(jc)
+    jc = OxmlElement("w:jc")
+    jc.set(qn("w:val"), "left")
+    pPr.append(jc)
+
+
+CODE_FONTS = ("consolas", "courier new", "courier", "lucida console",
+              "source code pro", "menlo", "monaco")
+
+
+def _is_code_paragraph(p):
+    """这段是不是**代码段**。
+
+    两种判据（任一命中即可）：
+      · 按**等宽字体**识别（我们插入的代码段都带 Consolas）
+      · 按**代码语法特征**识别 —— 模板给的代码框架行（如
+        `def check_password_security(password):` / `import jieba`）
+        在模板里是普通字体，但它们**是代码**，不该被算成"正文残留"。
+
+    ★ 为什么需要第二种：模板里的代码占位行不是等宽的，
+      只按字体判会把它们误报成"模板示例文字残留"。
+    """
+    for r in p.runs:
+        name = (r.font.name or "").lower()
+        if name and any(f in name for f in CODE_FONTS):
+            return True
+    return _looks_like_code_line(p.text or "")
+
+
+# Python 代码行特征（保守：宁可漏判也不误判）
+_CODE_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"def\s+\w+|class\s+\w+|import\s+\w|from\s+\w+\s+import|"
+    r"for\s+\w+\s+in|while\s|if\s|elif\s|else:|try:|except|finally:|"
+    r"return\b|print\(|assert\b|with\s+\w+\s+as\b|lambda\b|yield\b|"
+    r"\w+\s*=\s*[\w\"'\[\{]|self\.\w+|\w+\(.*\)\s*$|#\s*\w|\.{3}\s*$"
+    r")")
+
+
+def _looks_like_code_line(t):
+    """这行文本像不像代码行。"""
+    s = t.strip()
+    if not s:
+        return False
+    if s.startswith(("（", "(", "图", "一、", "二、", "三、", "四、", "五")):
+        return False
+    return bool(_CODE_LINE_RE.match(s))
+
+
+def _row_format_signature(doc):
+    """把文档里所有表格单元格的**格式特征**取成一个可比较的签名。
+
+    返回 {"space_after_sum": float, "line_spacing": [...], "fonts": [...]}
+
+    ★ 用途：交付前校验「格式未被破坏」——
+      填表改字若丢了段落级设置（SpaceAfter/行距），
+      模板的封面表会被撑高、封面被拆成两页（B12）。
+      这个签名让这类破坏**可被机器发现**，不靠肉眼。
+    """
+    space_after_sum = 0.0
+    line_spacing = []
+    fonts = []
+    for t in doc.tables:
+        for row in t.rows:
+            seen, cells = set(), []
+            for c in row.cells:
+                if id(c._tc) in seen:
+                    continue
+                seen.add(id(c._tc))
+                cells.append(c)
+            for c in cells:
+                for p in c.paragraphs:
+                    pf = p.paragraph_format
+                    sa = pf.space_after
+                    space_after_sum += sa.pt if sa is not None else 0.0
+                    ls = pf.line_spacing
+                    rule = pf.line_spacing_rule
+                    line_spacing.append((str(rule),
+                                         round(ls, 2) if isinstance(ls, float) else ls))
+                    # ★ 字体/字号：**只取有文字的 run**。
+                    #   空单元格在模板里没有字号（None），填了字之后才有 14pt ——
+                    #   那不是"格式被破坏"，是正常填内容，不能拿来比对。
+                    sz = None
+                    fname = None
+                    has_text = False
+                    for r in p.runs:
+                        if r.text.strip():
+                            has_text = True
+                            sz = r.font.size.pt if r.font.size else None
+                            fname = r.font.name
+                            break
+                    fonts.append((fname, sz) if has_text else None)
+    return {"space_after_sum": round(space_after_sum, 2),
+            "line_spacing": line_spacing, "fonts": fonts}
+
+
+def is_placeholder_text(text):
+    """这段是不是「待填的坑」（截图N / ... ... / 空标题）？"""
+    t = (text or "").strip()
+    if not t:
+        return True
+    return bool(PLACEHOLDER_RE.match(t))
+
+
+# ===========================================================================
+# ★ 正文替换（代码块 / 截图位）
+#
+# ★★ 边界安全是这里的第一要务（B14）：
+#   模板里「封面 → 正文」之间夹着封面表和它的空段。
+#   如果收集"待替换占位段"时越过了封面表边界，就会把**封面的空段一起删掉**
+#   —— 实测：模板封面表在 body[15]，填完变成 body[10]，
+#   5 个空段被当占位删了，封面结构被破坏。
+#   ⇒ 收集 victims 时**必须**先算出封面块边界，越界就停。
+# ===========================================================================
+
+# 章节小标题（结构骨架，**保留**，但其下的内容要换）
+SECTION_LABEL_RE = re.compile(
+    r"^\s*[（(]\s*[0-9一二三四五六七八九十]+\s*[)）]")
+
+
+def _cover_boundaries(doc):
+    """算出每个封面块在 body 里的**元素下标区间**（用于保护封面不被误删）。"""
+    bounds = []
+    for b in find_cover_blocks(doc):
+        bounds.append((b["table_para"], b["date_para"]))
+    return bounds
+
+
+def _protected_ranges(doc):
+    """受保护的段落下标集合（封面块内的段落绝不能被当成占位删掉）。"""
+    prot = set()
+    for b in find_cover_blocks(doc):
+        # 封面表之前到日期段之后，都算封面的一部分
+        start = b["before_para"] if b["before_para"] >= 0 else b["table_para"]
+        for i in range(start, b["date_para"] + 1):
+            prot.add(i)
+    return prot
+
+
+def collect_code_blocks(doc, code_label="（1）源代码",
+                        stop_labels=("（2）程序运行结果实验截图",
+                                     "程序运行结果实验截图"),
+                        limit=None):
+    """找出所有「代码块」：标题段 + 其后的占位段区间。
+
+    返回 [{"head_idx": 标题段下标, "victims": [占位段下标...]}]
+
+    ★ **边界安全**：
+      - 只在**下一个同类标题之前**收集占位段；
+      - **绝不越过封面块**（封面里的空段不是代码占位）；
+      - 只收**看起来是占位**的段（`... ...` / `截图N` / 空段），
+        遇到有实质文字的段落就停（那是内容，不是占位）。
+
+    ★ limit：模板里同一标签会出现**多次**（每个实验都有「（1）源代码」，
+      有的实验还出现两次），只取**前 limit 个** —— 后面的属于别的实验。
+    """
+    paras = doc.paragraphs
+    prot = _protected_ranges(doc)
+    heads = []
+    for i, p in enumerate(paras):
+        if p.text.strip() == code_label:
+            heads.append(i)
+            if limit and len(heads) >= limit:
+                break
+
+    out = []
+    for hi in heads:
+        victims = []
+        for j in range(hi + 1, len(paras)):
+            if j in prot:            # ★ 撞到封面 ⇒ 停，绝不越界
+                break
+            t = paras[j].text.strip()
+            if t.startswith(stop_labels):
+                break
+            if t == code_label:      # 下一个代码块标题 ⇒ 停
+                break
+            if SECTION_LABEL_RE.match(t):
+                break                # 章节小标题 ⇒ 停
+            if t and not _looks_like_code_line(t) and not is_placeholder_text(t):
+                break                # 有实质文字 ⇒ 那不是占位，停
+            victims.append(j)
+        out.append({"head_idx": hi, "victims": victims})
+    return out
+
+
+def fill_code_blocks(doc, code_files, code_model_el, code_label="（1）源代码"):
+    """把第 N 个「（1）源代码」块的内容替换成对应源文件的代码。
+
+    code_files: [文件名, ...]（按文档顺序）
+    返回实际替换的块数。
+
+    ★ 每个代码块用**自己的**代码格式基准（从该块的占位段克隆），
+      不共用 —— 各模板的代码段格式可能不同。
+    """
+    blocks = collect_code_blocks(doc, code_label, limit=len(code_files))
+    if len(code_files) > len(blocks):
+        raise ValueError("代码块数(%d) < 代码文件数(%d)"
+                         % (len(blocks), len(code_files)))
+    done = 0
+    for blk, fname in zip(blocks, code_files):
+        victims = blk["victims"]
+        if not victims:
+            continue
+        # 格式基准：第一个占位段（它就是模板给的代码格式）
+        model = paras_el(doc, victims[0])
+        with open(fname, encoding="utf-8") as f:
+            lines = [ln.rstrip("\n").rstrip("\r") for ln in f]
+        els = []
+        for ln in lines:
+            el = clone_para_el(model, ln)
+            _apply_code_style(el)
+            els.append(el)
+        head_el = paras_el(doc, blk["head_idx"])
+        cur = head_el
+        for el in els:
+            cur.addnext(el)
+            cur = el
+        for j in victims:
+            e = paras_el(doc, j)
+            if e is not None and e.getparent() is not None:
+                e.getparent().remove(e)
+        done += 1
+    return done
+
+
+def paras_el(doc, idx):
+    """第 idx 个段落的 w:p 元素（越界返回 None）。"""
+    ps = doc.paragraphs
+    if idx < 0 or idx >= len(ps):
+        return None
+    return ps[idx]._p
+
+
+def clone_para_el(model_el, text):
+    """克隆一个段落元素并替换文字（**保留 pPr/rPr**）。"""
+    el = copy.deepcopy(model_el)
+    runs = el.findall(qn("w:r"))
+    if not runs:
+        r = OxmlElement("w:r")
+        el.append(r)
+        runs = [r]
+    for extra in runs[1:]:
+        el.remove(extra)
+    r = runs[0]
+    for t in r.findall(qn("w:t")):
+        r.remove(t)
+    for br in r.findall(qn("w:br")):
+        r.remove(br)
+    for dr in r.findall(qn("w:drawing")):
+        r.remove(dr)
+    t = OxmlElement("w:t")
+    t.set(qn("xml:space"), "preserve")
+    t.text = text
+    r.append(t)
+    return el
+
+
+def _apply_code_style(el):
+    """代码段：等宽字体 + 去首行缩进 + 左对齐（模板的代码占位段带 2 字符首行缩进，
+    不去掉会让 Python 缩进层级错乱、长行被折断）。"""
+    r = el.find(qn("w:r"))
+    if r is not None:
+        rPr = r.find(qn("w:rPr"))
+        if rPr is None:
+            rPr = OxmlElement("w:rPr")
+            r.insert(0, rPr)
+        for old in rPr.findall(qn("w:rFonts")):
+            rPr.remove(old)
+        rf = OxmlElement("w:rFonts")
+        rf.set(qn("w:ascii"), CODE_FONTS[0])
+        rf.set(qn("w:hAnsi"), CODE_FONTS[0])
+        rf.set(qn("w:eastAsia"), "宋体")
+        rf.set(qn("w:cs"), CODE_FONTS[0])
+        rPr.insert(0, rf)
+    pPr = el.find(qn("w:pPr"))
+    if pPr is None:
+        pPr = OxmlElement("w:pPr")
+        el.insert(0, pPr)
+    for old in pPr.findall(qn("w:ind")):
+        pPr.remove(old)
+    ind = OxmlElement("w:ind")
+    ind.set(qn("w:firstLineChars"), "0")
+    ind.set(qn("w:firstLine"), "0")
+    ind.set(qn("w:startChars"), "0")
+    ind.set(qn("w:start"), "0")
+    pPr.append(ind)
+    for old in pPr.findall(qn("w:jc")):
+        pPr.remove(old)
+    jc = OxmlElement("w:jc")
+    jc.set(qn("w:val"), "left")
+    pPr.append(jc)
+
+
+# ===========================================================================
+# 封面几何 / 封面块识别
+#
+# ★ 封面个数**由文档决定**，不写死 —— 模板里有几个实验就自动有几个封面。
+#   （用户：「本来就已经能做到的东西，你非要再写一句话，还写死四个实验这个数量」）
+# ★ 封面独占整页**不需要专门规则**：模板里每个封面本来就是独立一页，
+#   分页机制各模板不同（实测：节分隔 / 空段落撑高 / 分页符，都可能），
+#   填表时还原原格式即可自动保持。
+# ===========================================================================
+
+# 封面块的三要素：封面表 → 「学院/院系」段 → 日期段
+# ★ **不写死任何一所学校的名字** —— 学院段按**机构名通用后缀**识别
+#   （学院 / 大学 / 学校 / 院系 / 校区 …），并在档案里填了「学院」时优先用档案值。
+_COLLEGE_SUFFIXES = ("学院", "大学", "学校", "院系", "校区", "分校", "系部")
+_DATE_RE = re.compile(r"^\s*(19|20)\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s*$")
+
+
+def _looks_like_institution(txt):
+    """这一段像不像「学院/学校/院系」名。"""
+    t = (txt or "").strip()
+    if not t or len(t) > 40:
+        return False
+    return any(s in t for s in _COLLEGE_SUFFIXES)
+
+
+def find_cover_blocks(doc, profile=None):
+    """自动切分出文档里的所有**封面块**（个数由文档决定，不写死）。
+
+    识别依据（**按内容特征，不按行数** —— 各模板的封面表行数不同：
+    Python 模板 6 行（多一行「实验项目」），Linux 模板 5 行）：
+      · 一张**首行左格是「课程名称」**的表
+      · 其后紧跟**学院/院系**段
+      · 再往后是日期段
+
+    返回 [{"table_idx": int, "table_para": int, "college_para": int,
+            "date_para": int, "before_para": int}]，按文档顺序。
+    """
+    prof = profile if profile is not None else load_profile()
+    college_key = (prof or {}).get("学院") or ""
+    paras = doc.paragraphs
+    # 找出所有"封面表"：首行左格是「课程名称」（行数不限）
+    cover_tables = []
+    for ti, t in enumerate(doc.tables):
+        if not t.rows:
+            continue
+        try:
+            head = t.cell(0, 0).text.strip().replace(" ", "").replace("　", "")
+        except Exception:
+            continue
+        if head.startswith("课程名称"):
+            cover_tables.append(ti)
+
+    blocks = []
+    for ti in cover_tables:
+        t = doc.tables[ti]
+        # 封面表所在段落的下标
+        tbl_para = _body_index_of_table(doc, ti)
+        if tbl_para < 0:
+            continue
+        college_para = -1
+        date_para = -1
+        for i in range(tbl_para + 1, min(tbl_para + 40, len(paras))):
+            txt = paras[i].text.strip()
+            if college_para < 0 and (college_key and college_key in txt
+                                     or _looks_like_institution(txt)):
+                college_para = i
+                continue
+            if college_para >= 0 and date_para < 0 and _DATE_RE.match(txt):
+                date_para = i
+                break
+        if college_para < 0:
+            continue
+        # ★ 日期段是**可选的** —— 有的模板封面没有日期（实测 Linux 模板就没有），
+        #   这时封面块到「学院」段为止。
+        if date_para < 0:
+            date_para = college_para
+        # 封面表之前的最后一个非空段落（"实 验 报 告"标题）
+        before_para = -1
+        for i in range(tbl_para - 1, -1, -1):
+            if paras[i].text.strip():
+                before_para = i
+                break
+        # ★ 结构指纹：封面表**前后**的空段数。
+        #   用来发现「封面空段被当占位删掉」这类结构破坏（B14）——
+        #   只比几何高度看不出来（空段被删会让封面变矮，反而不溢出）。
+        gaps_before = 0
+        for i in range(before_para + 1, tbl_para):
+            if not paras[i].text.strip() and not paras[i]._p.findall(
+                    ".//" + qn("w:drawing")):
+                gaps_before += 1
+        gaps_after = 0
+        for i in range(tbl_para + 1, college_para):
+            if not paras[i].text.strip():
+                gaps_after += 1
+        blocks.append({"table_idx": ti, "table_para": tbl_para,
+                       "college_para": college_para, "date_para": date_para,
+                       "before_para": before_para,
+                       "gaps_before": gaps_before, "gaps_after": gaps_after})
+    return blocks
+
+
+def _body_index_of_table(doc, ti):
+    """第 ti 张表在 doc.paragraphs 序列里对应的段落下标（用 body 顺序对齐）。"""
+    body = doc.element.body
+    tbl_no = -1
+    for child in body.iterchildren():
+        if child.tag.split("}")[-1] == "tbl":
+            tbl_no += 1
+            if tbl_no == ti:
+                # 表格前一个 w:p 就是它的宿主段落下标
+                prev = child.getprevious()
+                if prev is None:
+                    return -1
+                # 在 doc.paragraphs 里找这个元素的下标
+                for i, p in enumerate(doc.paragraphs):
+                    if p._p is prev:
+                        return i
+                return -1
+    return -1
+
+
+def cover_geometry(doc, baseline_doc=None):
+    """估算每个封面的**总高**，判断封面会不会溢出。
+
+    返回 {"content_height": 版心高pt, "covers": [{"index":…, "height":…,
+            "fits": bool}], "all_fit": bool}
+
+    ★ **相对判断优先于绝对阈值**：
+      纯几何估算（字号×行距）**系统性低估**真实高度（实测模板封面真实占用
+      ~645pt，几何只估出 469pt）—— 所以绝对阈值不可靠。
+      ⇒ 有 baseline 时用**相对法**：与模板的封面几何对比，
+        变高超过容差 ⇒ 溢出。
+      ⇒ 没有 baseline 时用**绝对法**（按估算值 × 校准系数），只作粗判。
+
+    实测校准（Word COM 只读复核）：
+        模板     → 不溢出 ✅
+        被破坏的 → 溢出 ❌（SpaceAfter 被撑大 48pt + 行距变化 ≈ 100pt）
+    """
+    sec = doc.sections[0]
+    content_h = sec.page_height.pt - sec.top_margin.pt - sec.bottom_margin.pt
+    paras = doc.paragraphs
+    blocks = find_cover_blocks(doc)
+
+    def measure(bl):
+        out = []
+        for b in bl:
+            start = b["before_para"] if b["before_para"] >= 0 else b["table_para"]
+            h = 0.0
+            for i in range(start, b["table_para"]):
+                h += _para_height(paras[i])
+            h += _table_height(doc.tables[b["table_idx"]])
+            for i in range(b["table_para"] + 1, b["date_para"] + 1):
+                h += _para_height(paras[i])
+            out.append(h)
+        return out
+
+    heights = measure(blocks)
+
+    # 相对法：与模板比
+    base_heights = None
+    if baseline_doc is not None:
+        b_blocks = find_cover_blocks(baseline_doc)
+        if b_blocks:
+            bparas = baseline_doc.paragraphs
+            base_heights = []
+            for b in b_blocks:
+                start = (b["before_para"] if b["before_para"] >= 0
+                         else b["table_para"])
+                h = 0.0
+                for i in range(start, b["table_para"]):
+                    h += _para_height(bparas[i])
+                h += _table_height(baseline_doc.tables[b["table_idx"]])
+                for i in range(b["table_para"] + 1, b["date_para"] + 1):
+                    h += _para_height(bparas[i])
+                base_heights.append(h)
+
+    covers = []
+    for bi, b in enumerate(blocks, 1):
+        h = heights[bi - 1]
+        if base_heights and bi <= len(base_heights):
+            # 相对：比模板高过容差（模板本身离版心还有余量）
+            tol = 12.0
+            fits = (h - base_heights[bi - 1]) <= tol
+        else:
+            # 绝对：估算值 × 校准系数（真实高度 ≈ 估算 × 1.38），
+            #       再与版心比
+            fits = (h * 1.38) <= content_h
+        covers.append({"index": bi, "height": round(h, 1),
+                       "base": round(base_heights[bi - 1], 1)
+                       if base_heights and bi <= len(base_heights) else None,
+                       "fits": fits})
+    return {"content_height": round(content_h, 1), "covers": covers,
+            "all_fit": all(c["fits"] for c in covers) if covers else True,
+            "relative": bool(base_heights)}
+
+
+def _para_height(p):
+    """估算段落高度（pt）：字号 × 行数 + 段前 + 段后。
+
+    ★ 含图片的段落按**图片实际高度**算（校徽那类横幅图有 60pt+，
+      按空段算会低估几十 pt）。
+    """
+    # 图片高度（取该段里最大的那一张）
+    img_h = 0.0
+    for dr in p._p.findall(".//" + qn("w:drawing")):
+        ext = dr.find(".//" + qn("wp:extent"))
+        if ext is not None:
+            try:
+                img_h = max(img_h, int(ext.get("cy") or 0) / 12700.0)
+            except (TypeError, ValueError):
+                pass
+    try:
+        sz = p.runs[0].font.size.pt if p.runs and p.runs[0].font.size else 10.5
+    except Exception:
+        sz = 10.5
+    pf = p.paragraph_format
+    before = pf.space_before.pt if pf.space_before is not None else 0.0
+    after = pf.space_after.pt if pf.space_after is not None else 0.0
+    ls = pf.line_spacing
+    if isinstance(ls, float) and ls > 0:
+        line_h = sz * ls
+    elif ls:
+        line_h = ls
+    else:
+        line_h = sz * 1.2
+    return max(line_h, img_h) + before + after
+
+
+def _table_height(t):
+    """估算表格高度（pt）：每行取 max(声明行高, 内容行高估算)。"""
+    h = 0.0
+    for row in t.rows:
+        trPr = row._tr.find(qn("w:trPr"))
+        declared = None
+        if trPr is not None:
+            th = trPr.find(qn("w:trHeight"))
+            if th is not None:
+                try:
+                    declared = int(th.get(qn("w:val"))) / 20.0
+                except (TypeError, ValueError):
+                    declared = None
+        content = 0.0
+        for cell in row.cells:
+            for p in cell.paragraphs:
+                content = max(content, _para_height(p))
+        h += max(declared or 0.0, content)
+    return h
+
+
+# ===========================================================================
+# 材料里的格式要求抽取
+#
+# ★ 格式来源优先级：**材料有要求按材料，没要求按模板**。
+#   本函数只负责「找出材料里写了哪些格式要求」，
+#   抽到的条目**原样保留**，别自作主张翻译成数字。
+# ===========================================================================
+
+# 格式相关关键词（命中即认为这行可能含格式要求）
+_FORMAT_KEYWORDS = (
+    "字体", "字号", "磅", "行距", "倍行", "段前", "段后", "页边距",
+    "宋体", "黑体", "楷体", "仿宋", "微软雅黑", "Times New Roman",
+    "Arial", "Calibri", "小四", "四号", "五号", "小五", "三号",
+    "页眉", "页脚", "封面", "标题样式", "编号", "图表编号", "题注",
+    "统一", "格式要求", "排版", "打印", "提交",
+)
+
+
+def survey_format_requirements(materials):
+    """从材料里抽取**格式要求**条目。
+
+    materials: {"slides": [pptx 路径], "steps": [docx 路径], ...}
+    返回 [{"source": 文件名, "text": 原文, "kinds": [命中的格式关键词]}]
+
+    ★ 抽不到就返回空列表 ⇒ 走「按模板来」那一支（不是错误）。
+    ★ 抽到的**原样记账**，不要自作主张把「小四」翻译成 12pt。
+    """
+    out = []
+    for kind in ("slides", "steps", "other"):
+        for path in (materials or {}).get(kind, []) or []:
+            try:
+                texts = _extract_texts(path)
+            except Exception:
+                continue
+            for line in texts:
+                s = line.strip()
+                if not s or len(s) > 120:
+                    continue
+                hits = [k for k in _FORMAT_KEYWORDS if k in s]
+                if hits:
+                    out.append({"source": os.path.basename(path), "text": s,
+                                "kinds": hits})
+    return out
+
+
+def _extract_texts(path):
+    """把 pptx/docx/txt 的纯文本抽出来（尽量少依赖，失败就跳过）。"""
+    low = str(path).lower()
+    if low.endswith(".pptx"):
+        from pptx import Presentation
+        p = Presentation(path)
+        lines = []
+        for s in p.slides:
+            for sh in s.shapes:
+                if sh.has_text_frame:
+                    for para in sh.text_frame.paragraphs:
+                        t = "".join(r.text for r in para.runs)
+                        if t.strip():
+                            lines.append(t)
+        return lines
+    if low.endswith(".docx"):
+        import docx as _docx
+        d = _docx.Document(path)
+        return [p.text for p in d.paragraphs if p.text.strip()]
+    if low.endswith((".txt", ".md")):
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            return f.read().splitlines()
+    return []
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "survey":
+        sv = survey_workspace(sys.argv[2] if len(sys.argv) > 2 else None)
+        print("root     :", sv.root)
+        print("template :", sv.template)
+        for c in sv.candidates:
+            print("  %6d  %s" % (c["score"], c["path"]))
+            for r in c["reasons"]:
+                print("         -", r)
+        for k, v in sv.materials.items():
+            if v:
+                print("%-8s:" % k, v)
+    elif len(sys.argv) > 1 and sys.argv[1] == "name":
+        for n in sys.argv[2:]:
+            print(resolve_deliver_name(n, ext=".docx"))
+    else:
+        print(__doc__)

@@ -1,0 +1,51 @@
+# 更新记录
+
+## 3.0.0 — 2026-12-08（开源首版）
+
+**这一版把「个人信息」彻底从 skill 本体里拆出去**，让仓库可以公开。
+
+### 拆分：档案从本体里独立出来
+
+- 新增 `references/profile.local.md` —— **每个使用者自己的档案**（身份 + 本机环境），
+  在 `.gitignore` 里，**不入库、不外传**
+- `references/profile.md` 降级为**模板**（字段空位 + 用法说明），所有人共用一份
+- 档案查找顺序：`$COURSEWORK_PROFILE` → `~/.config/coursework/profile.md` →
+  `references/profile.local.md` → `references/profile.md`（模板）
+
+### 建档：两档分开填
+
+- 新增 `scripts/init_profile.py`
+  - `--probe`：**Agent 自己探**本机环境（操作系统 / 主机名 / 用户名 / WSL / 终端 / 工具链），
+    全部只读命令
+  - `--name/--student-id/--class/--major/--college/--school`：写**用户填**的身份信息
+  - 无参数：交互式
+- SKILL.md 新增 **§0.8 首次使用 · 建档**：身份信息**一次性问完 6 项**，之后不再问
+
+### 脚本去硬编码
+
+| 改动 | 说明 |
+|---|---|
+| `docx_fill.load_profile()` | 改为按查找顺序找档案；`PROFILE_FALLBACK` 不再含任何真值 |
+| `docx_fill.resolve_deliver_name()` | 档案里没填的字段**跳过替换**（不再把占位词删成空串） |
+| `docx_fill._score_doc()` | 成品判定改用**档案里的值**，不再写死某人的姓名学号 |
+| `make_shot_spec.py` | 提示符用户名/主机名改为**自探** |
+| `cleanup_pending.py` | 删除通道改为**通用可恢复删除**（`TRASH_CMD` → `trash`/`trash-put` → `gio trash` → Windows 回收站），不再写死某台机器上的删除器路径；都不可用时**报错不静默删** |
+
+### 规则内联（外部用户拿不到私有记忆里的细则）
+
+- 新增 `references/caption-standard.md` —— 图题注规范（CY/T 171—2019）全文
+- SKILL.md 里原本指向外部记忆的题注细则、沉淀落点等表述，改为自足表述
+
+### 随仓走的门禁
+
+- `tests/check_no_pii.py` —— 个人信息 / 内部黑话 / 教学材料扫描（工作树 + git 全历史 + commit 身份），
+  **命中即非零退出**。禁词表用 base64 存，避免脚本自己被判成命中
+- `tests/check_structure.py` —— frontmatter / 关键文件 / **个人档案未被提交** / 语法自检
+
+### 其它
+
+- frontmatter `owner` 改为 GitHub ID；`metadata.profile` 指向 `profile.local.md`，
+  另加 `profile_template`
+- README：中文为主，说明**主要面向计算机专业学生**（与 pixel-shot 配套），
+  其它专业可用但弱，并给出「其它专业怎么改」的位置
+- MIT License
