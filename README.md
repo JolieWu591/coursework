@@ -43,7 +43,11 @@ npx skills add JolieWu591/pixel-shot
 
 ### 方法二：git clone（手动）
 
-把仓库 clone 到你的 agent 的 skills 目录（**目录名按你所用 agent 的说明来**，常见的是 `~/.claude/skills/`）：
+把仓库 clone 到你的 agent 的 skills 目录：
+
+- **MiniMax Code**：`~/.minimax/skills/`（Windows：`%USERPROFILE%\.minimax\skills\`）
+- **Claude Code**：`~/.claude/skills/`（Windows：`%USERPROFILE%\.claude\skills\`）
+- **其它 agent**：目录名按你所用 agent 的说明来
 
 
 ```bash
