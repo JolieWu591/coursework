@@ -413,7 +413,7 @@ python scripts/init_profile.py --name "<姓名>" --student-id "<学号>" --class
 
 | 坑 | 结论 |
 |---|---|
-| Word COM `SaveAs()` / `SaveAs2()` **无限挂死** | `.docx` 用 python-docx 直写；`.doc` 走 LibreOffice 转换 |
+| Word COM 凡「**写新文件**」**无限挂死**（`SaveAs`/`SaveAs2`/**`ExportAsFixedFormat` 导 PDF**/`PrintOut`；txt/rtf/docx/旧 doc 全中） | 只有**就地 `Save()`** 正常（0.1~1.4 s）。**docx→pdf 一律走 LibreOffice headless（须带独立 profile）** |
 | 插段后**数字下标全漂** | 全程用元素引用 `para._p`，先抓引用再操作 |
 | **删段落后「第 N 个」序号也漂** | 同名段落**一次收齐元素引用**再逐个替换（`collect_named`）—— 否则实验二的内容会插进实验一 |
 | **`doc.paragraphs` 每次返回新对象** | `list.index()` 按身份比较必失败 → 一律用**文本匹配找下标** |

@@ -173,7 +173,10 @@ python tests/check_structure.py
 
 ## 已知边界
 
-- **Word COM 的 `SaveAs`/`SaveAs2` 会无限挂死** —— 产出 `.docx` 请直接用 python-docx；`.doc` 走 LibreOffice headless（需带独立 profile）。
+- **Word COM 凡「写新文件」会无限挂死** —— `SaveAs`/`SaveAs2`（txt/rtf/docx/旧版 .doc 全中）、**`ExportAsFixedFormat`（导 PDF）**、`PrintOut`（打印）都会挂（实测 300 s 不返回，CPU 空转、无弹窗、无异常）；**只有就地 `Save()` 正常**（0.1~1.4 s）。判据是「写不写新文件」，不是格式 —— 给非法路径会立刻报错，给合法路径才挂。
+  ⇒ 产出 `.docx` 请直接用 python-docx；`.doc` 走「复制成新文件名 → 就地 `Save()`」；**docx→pdf 走 LibreOffice headless（需带独立 profile）**。
+- **动手前先查已知坑**：Word/Office 自动化、docx→pdf 这类任务的坑**早写在记忆和本 skill 的已知边界表里** —— 先 grep 再动手，别从零重测（2026-12-09 白烧一小时重踩同一个坑）。
+- **验证性操作先 `Copy-Item` 到副本**：别在原始文件上试写（同一天曾把源 docx 重存并嵌了字体，206 KB → 4.8 MB）。
 - **孤立媒体部件**：用 python-docx 删掉图片 run 后，旧图片仍留在 docx 包内（不可见、无害，占几百 KB）。要彻底清掉得重写 zip，风险大于收益，一般不动。
 - **模板的分页机制各不相同**（有的靠节分隔、有的靠空段落撑高）—— 所以「封面独占一页」这类做法**不写死**，一切从当前模板推导。
 
