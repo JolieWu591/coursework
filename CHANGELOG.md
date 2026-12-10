@@ -1,5 +1,27 @@
 # 更新记录
 
+## 3.0.2 — 2026-12-10
+
+### 新增：docx → PDF 转换脚本
+
+- 新增 `scripts/docx_to_pdf.py` —— **docx → PDF** 交付物（LibreOffice headless + 独立 profile）
+  - 用法：`python scripts/docx_to_pdf.py <src.docx> [--out-dir <目录>] [--timeout 120] [--json]`
+  - 成功：打印目标 PDF 的**绝对路径 + 字节数**，退出码 0
+  - 失败 / 超时：非 0 退出码，并**原样打印 soffice 的 stdout / stderr**
+- 补齐三处「已知边界表写了路径、却没有实现」的缺口：
+  - 独立 profile 必带（否则静默无产出、退出码 -1）
+  - **stderr 的 `Could not find platform independent libraries <prefix>` 是无害噪声**
+    （清空 PYTHONHOME/PYTHONPATH 也会出现）——**绝不据此判失败**
+  - 成败只看「退出码 = 0」+「PDF 落盘且大小 > 0」两条
+- 超时保护：soffice 挂死时**强杀整棵进程树**（`soffice.exe` 只是启动器，真正干活的是 `soffice.bin`）
+- PowerShell 侧配套坑也记进 §7：`Start-Process -PassThru` **必须先取一次 `.Handle`**
+  才能在 `WaitForExit()` 后读到真实退出码；**不能用 `-Wait`**（soffice 挂死时会无限阻塞）
+
+### 同步位置
+
+- `SKILL.md` §6 scripts 索引 + §7 已知边界表、`README.md` 目录结构、
+  `tests/check_structure.py` 关键文件清单 —— 同步更新。
+
 ## 3.0.1 — 2026-12-09
 
 ### 已知边界表：补全「Word COM 写新文件」的全貌

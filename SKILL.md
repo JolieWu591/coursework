@@ -401,6 +401,7 @@ python scripts/init_profile.py --name "<姓名>" --student-id "<学号>" --class
 | 脚本 | 干什么 | 怎么用 |
 |---|---|---|
 | `scripts/doc_to_docx.py` | 第 0 步：`.doc` → `.docx` + 改名 + **保真度闸门** | `python scripts/doc_to_docx.py <src.doc> --out-dir <目录>` |
+| `scripts/docx_to_pdf.py` | **docx → PDF** 交付物（LibreOffice headless + **独立 profile**；成败只看退出码 + 产物，**不看 stderr**；超时强杀 soffice） | `python scripts/docx_to_pdf.py <src.docx> [--out-dir <目录>] [--timeout 120]` |
 | `scripts/docx_fill.py` | 通用 docx 填充库：自探索 / 命名 / 填表 / 按锚点插段 / 插图 / 改旧图 **+ 模板勘查**（`collect_named` / `scan_headings` / `classify_sections` / `derive_content_width` / `detect_caption_convention` / `build_caption`）**+ 格式保护**（`snapshot_para_format` / `restore_para_format`）**+ 封面体检**（`find_cover_blocks` / `cover_geometry`）**+ 材料格式要求**（`survey_format_requirements`）**+ 正文替换**（`fill_code_blocks`，内置封面边界保护） | `from docx_fill import DocxEditor, resolve_deliver_name, survey_workspace, fill_code_blocks, cover_geometry, survey_format_requirements` |
 | `scripts/check_docx.py` | 交付前客观校验（表填没填 / 断句残留 / 题注连续 / **题注规范** / **格式未被破坏** / **封面未跨页** / **模板残留** / **装饰图未被动** / 图后接题注 / 图宽统一 / 原模板未动） | `python scripts/check_docx.py <docx> [--baseline <原始模板docx>] [--expect-images N] [--expect-captions N]` |
 | `scripts/make_shot_spec.py` | 从「命令 + 真实输出」生成 pixel-shot 规格 | `python scripts/make_shot_spec.py <job.json> --out <spec.json>` |
@@ -423,7 +424,11 @@ python scripts/init_profile.py --name "<姓名>" --student-id "<学号>" --class
 | **中文 docstring 被断句启发式误报** | 代码行按**等宽字体**识别，不参与断句判定 |
 | **docstring 里嵌 `"""` 提前闭合字符串** | 写注释时别在 docstring 里再嵌三引号（会 SyntaxError） |
 | `doc.add_paragraph()` 挂到文末 | **必须** `anchor._p.addnext(p._p)` 搬走 |
-| LibreOffice 转档静默无产出、退出码 -1 | **必须带独立 profile** |
+| LibreOffice 转档静默无产出、退出码 -1 | **必须带独立 profile**（`-env:UserInstallation=file:///...`） |
+| ★ **docx→pdf 的 soffice 恒往 stderr 写 "Could not find platform independent libraries \<prefix\>"** | **无害噪声** —— 即使 PYTHONHOME/PYTHONPATH 全空也一样出现，与成败无关。**绝不据此判失败**（清空环境变量不是解法，真正起作用的是「独立 profile」+「不让 stderr 决定成败」） |
+| ★ **docx→pdf 的成败只看两件事** | ① soffice **退出码 = 0** ② 目标 **PDF 落盘且大小 > 0**。缺一即失败，失败时打印 soffice 的 stdout/stderr 原文 |
+| ★ **PowerShell 侧读 soffice 退出码** | `Start-Process -PassThru` **不加 `-Wait` 时 ExitCode 读出为 null** → 必须**先取一次 `$proc.Handle` 缓存句柄**，并在 `HasExited` 后调用 `WaitForExit()` 才能读到真实退出码 |
+| ★ **不能用 `Start-Process -Wait` 等 soffice** | soffice 挂死时 `-Wait` 会让脚本**无限阻塞、超时形同虚设** → 必须「起进程 + 轮询 + 超时强杀」，且要连 `soffice.bin` 子进程一起收 |
 | **模板不一定是 `.doc`** | 第 0 步**两种格式都跑**，脚本自己分流（`.doc` 转 / `.docx` 直通）——**不要靠 agent 临场判断** |
 | 图像生成模型不可用（额度不足 / 被业务层拒绝） | 别重试 → 界面截图一律走 `pixel-shot` |
 | 段落数两套口径 | Word 含表格单元格、python-docx body 不含 → 比对时改比**非空正文段落数**与**表格单元格总字符数** |

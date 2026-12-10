@@ -128,6 +128,7 @@ coursework/
 │   ├── init_profile.py           建档（--probe 自探本机 / 写身份 / 交互）
 │   ├── docx_fill.py              docx 填充库（模板勘查、插段插图、填表改名）
 │   ├── doc_to_docx.py            .doc → .docx 转档 + 保真度闸门
+│   ├── docx_to_pdf.py            docx → PDF（LibreOffice headless + 独立 profile）
 │   ├── check_docx.py             交付前客观校验
 │   ├── make_shot_spec.py         从真实运行结果生成截图规格
 │   └── cleanup_pending.py        待删清单（可恢复删除）
@@ -146,7 +147,7 @@ coursework/
 | **Python 3.8+** | 跑脚本 | 必需 |
 | **python-docx** | 读写 .docx | 必需（`pip install python-docx`） |
 | **Chrome 或 Edge** | 无头渲染截图 | 出图那步用不了（`pixel-shot` 需要） |
-| **LibreOffice** | `.doc` → `.docx` | 只影响老 `.doc` 模板的转档 |
+| **LibreOffice** | `.doc` → `.docx`、**docx → PDF** | 只影响老 `.doc` 模板的转档 / 需要 PDF 交付物时的转档 |
 
 ---
 

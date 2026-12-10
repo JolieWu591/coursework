@@ -26,6 +26,7 @@ REQUIRED_FILES = [
     "scripts/docx_fill.py",
     "scripts/check_docx.py",
     "scripts/doc_to_docx.py",
+    "scripts/docx_to_pdf.py",
     "scripts/make_shot_spec.py",
     "scripts/cleanup_pending.py",
     "tests/check_no_pii.py",
