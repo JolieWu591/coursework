@@ -924,22 +924,16 @@ def is_decorative_media(doc):
     ★ 用 media 文件名而不是下标来标记装饰图 ——
       下标会因为取不到 rid 的 drawing（形状/文本框）而错位，
       判据是「同一个 media 文件被引用 ≥3 次且尺寸完全一致」。
+
+    ★★ 2026-12：改为**直接复用 `_drawing_entries()` 的 decor 标记**。
+      原来这里自己实现了一套判据（只有「复用 ≥3 次」那一条），
+      而 `_drawing_entries()` 已加判「封面表之前的图 = 封面横幅 = 装饰图」
+      ⇒ 同一份文档，两处 API 会给出**不同答案**（实测：本模板下
+      本函数返回空集、`_drawing_entries` 认出 image1.jpeg 是装饰图）。
+      ⇒ 装饰图判定**只留一处实现**，另一处引用它 —— 不再各写各的。
     """
-    used = {}
-    sizes = {}
-    for p in doc.paragraphs:
-        for dr in p._p.findall(".//" + qn("w:drawing")):
-            target = _drawing_media(doc, dr)
-            if target is None:
-                continue
-            used[target] = used.get(target, 0) + 1
-            ext = dr.find(".//" + qn("wp:extent"))
-            if ext is not None:
-                sizes.setdefault(target, set()).add(
-                    (round(int(ext.get("cx") or 0) / 12700.0, 1),
-                     round(int(ext.get("cy") or 0) / 12700.0, 1)))
-    return {m for m, n in used.items()
-            if n >= 3 and len(sizes.get(m, ())) == 1}
+    return {e["media"] for e in _drawing_entries(doc)
+            if e["decor"] and e["media"]}
 
 
 def find_decorative_images(doc):
@@ -951,8 +945,10 @@ def find_decorative_images(doc):
     判据：
       · 同一个 **media 文件**被引用 **≥3 次**
       · 这些实例的**宽高完全一致**（同一张图缩放出来的）
+      · **封面表之前的图**（封面横幅/校名照片）—— 即使全文只出现一次
     ★ 内容图各是各的 media 文件（复用次数通常 1~2），不会被误判。
-    ★ 不要用「位置靠前」—— 校徽出现在**每个实验的封面**上，不只第一页。
+    ★ 「位置靠前」只能用在**封面表之前**这个范围里 ——
+      不能泛化成「靠前就是装饰」（校徽也可能出现在每个实验的封面，不只第一页）。
 
     返回：装饰图 media 文件名集合（**不是下标** —— 下标会因取不到 rid 的
     drawing 而错位；要按图判断请用 _drawing_entries() 里的 decor 标记）。

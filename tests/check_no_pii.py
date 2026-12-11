@@ -70,6 +70,11 @@ GENERIC_ALLOW = {
     "temp", "tmp", "home", "administrator", "runner", "node", "code",
 }
 
+# git 对象名（commit SHA / blob SHA）：扫历史前先抹掉
+#   —— SHA 的十六进制位里天然会出现连续 10 位纯数字，会把「10 位学号样式」
+#      这条正则**随机**点着（实测：某个 commit 的 SHA 中段就含一串连续 10 位数字）。
+_GIT_SHA_RE = re.compile(r"\b[0-9a-f]{40}\b")
+
 
 def _is_generic_home(name):
     return name.lower() in GENERIC_ALLOW
@@ -152,11 +157,21 @@ def scan_worktree(hits, literals):
 
 
 def scan_history(hits, literals):
-    """扫 git 全历史（`git log --all -p`）。"""
+    r"""扫 git 全历史（`git log --all -p`）。
+
+    ★★ **先把 git 对象名（commit SHA / blob SHA）抹掉再扫**（2026-12 修）：
+      `git log -p` 的输出里含大量 40 位十六进制 SHA。SHA 的十六进制位里
+      **天然会出现连续 10 位纯数字**（每个字符 10/16 的概率是数字），
+      而「10 位学号样式」这条正则 `\d{10}` 必然命中其中一段
+      ⇒ 约 **28% 的新提交**会被这条正则**随机假红**（实测：某个 commit
+      的 SHA 中段就含一串连续 10 位数字，与任何个人信息无关）。
+      ⇒ 扫描前把 SHA 整体替换掉 —— SHA 不是隐私，且长度固定不会藏内容。
+    """
     ok, out = _git("log", "--all", "-p", "--no-color")
     if not ok:
         print("！ 读不到 git 历史（不是 git 仓？），跳过历史扫描")
         return
+    out = _GIT_SHA_RE.sub("<sha>", out)
     _scan_text(out, "<git 历史>", hits, literals)
 
 
