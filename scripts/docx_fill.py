@@ -838,6 +838,26 @@ def _drawing_media(doc, dr):
         return None
 
 
+def _banner_para_cut(doc):
+    """封面横幅的分界点 = **第一张封面表所在的段落下标**。
+
+    封面表**之前**的图 = 封面横幅（校名照片/校徽）⇒ 装饰图：
+    它不需要题注，也不参与「内容图宽度统一」。
+
+    ★ 为什么不能只靠「同一 media 复用 ≥3 次且尺寸一致」那一条：
+      那条只对「每个实验封面各放一个校徽」的模板成立（实测 Linux 模板）。
+      本模板的封面横幅**全文只出现一次** ⇒ 被误判成内容图
+      ⇒ 门禁要求它配题注 + 与内容图同宽 ⇒ 连**原始模板自己**都 FAIL。
+    """
+    try:
+        blocks = find_cover_blocks(doc)
+    except Exception:
+        return None
+    if not blocks:
+        return None
+    return min(b["table_para"] for b in blocks)
+
+
 def _drawing_entries(doc):
     """按**文档顺序**列出所有图片。
 
@@ -867,6 +887,9 @@ def _drawing_entries(doc):
                 sizes.setdefault(target, set()).add(
                     (round(cx / 12700.0, 1), round(cy / 12700.0, 1)))
 
+    # ★ 封面横幅（校名照片/校徽）在封面表**上方** —— 它是装饰，不是内容图。
+    banner_cut = _banner_para_cut(doc)
+
     out = []
     for i, p in enumerate(doc.paragraphs):
         for dr in p._p.findall(".//" + qn("w:drawing")):
@@ -879,6 +902,13 @@ def _drawing_entries(doc):
             decor = bool(target
                          and used.get(target, 0) >= 3
                          and len(sizes.get(target, ())) == 1)
+            # ★ 封面横幅也算装饰图 —— 它不需要题注，也不参与「内容图宽度统一」。
+            #   为什么单列一条判据：原来只有「同一 media 被引用 ≥3 次且尺寸一致」
+            #   （那是「每个实验封面各放一个校徽」的模板才成立的形状）。
+            #   本模板的封面横幅**全文只出现一次** ⇒ 被误判成内容图
+            #   ⇒ 门禁要求它配题注 + 与内容图同宽 ⇒ 连原始模板自己都 FAIL。
+            if not decor and target and banner_cut is not None and i < banner_cut:
+                decor = True
             # ★ media 为 None = 不是位图（是形状/文本框那类 drawing），
             #   不是"内容图"，也不该要求题注。
             is_picture = target is not None
@@ -1393,7 +1423,29 @@ def find_cover_blocks(doc, profile=None):
         # ★ 日期段是**可选的** —— 有的模板封面没有日期（实测 Linux 模板就没有），
         #   这时封面块到「学院」段为止。
         if date_para < 0:
-            date_para = college_para
+            # ★★ 但**空着的日期槽**要算进去（2026-12 修）：
+            #   模板的封面在「学院」下面**预留了一行空的日期位**
+            #   （本模板 = 承载封面节 sectPr 的那一段）。
+            #   原来只按日期**文本**找日期段 ⇒ 空槽被漏掉：
+            #     · 模板侧封面高度被低估一行的量
+            #     · 学生把日期填进去后，成品高度多出这一行
+            #   ⇒ 相对比较必然超容差 ⇒ 门禁误报「封面会溢出」。
+            #   判据：**学院段之后、封面节结束之前**的段落若**全是空的**，
+            #   那段区就是预留的日期槽（末尾那段的 sectPr 才是封面节的结束）。
+            sec_end = -1
+            for i in range(college_para + 1, len(paras)):
+                pPr = paras[i]._p.find(qn("w:pPr"))
+                if pPr is not None and pPr.find(qn("w:sectPr")) is not None:
+                    sec_end = i
+                    break
+            if sec_end > college_para:
+                gap = list(range(college_para + 1, sec_end + 1))
+                if all(not paras[i].text.strip()
+                       and not paras[i]._p.findall(".//" + qn("w:drawing"))
+                       for i in gap):
+                    date_para = sec_end
+            if date_para < 0:
+                date_para = college_para
         # 封面表之前的最后一个非空段落（"实 验 报 告"标题）
         before_para = -1
         for i in range(tbl_para - 1, -1, -1):

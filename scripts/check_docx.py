@@ -487,6 +487,54 @@ def check_caption_follows(d):
     return bad
 
 
+def check_sections_consistent(d, base_doc):
+    """分节结构与模板一致 —— ★ **不比对节数**（2026-12 修）。
+
+    ★★ 为什么不能比节数：
+      模板的节数 = 「模板里有几个实验就有几节」+「1 节封面」。
+      老师要求「把缺的实验补上、四个实验放一个文档」⇒ **必然**比模板多节。
+      原判据是「节数相等」⇒ **任何补实验的交付物都被判 FAIL**，
+      等于逼着人把四个实验硬塞进模板的两节里（那才是真破坏）。
+      ⇒ 改成判**实质**（这才是「格式未被破坏」的本意）：
+        ① 成品节数 **≥** 模板节数（不能少于模板）
+        ② **每一节**的页面设置（纸张/页边距/页眉页脚引用）必须与**模板某节**一致
+           —— 新增的实验节必须是**照模板复制**的，不能自己另起一套版式
+
+    返回 (ok: bool, detail: str)
+    """
+    def sig(doc):
+        out = []
+        for s in doc.sections:
+            sp = s._sectPr
+            refs = []
+            for r in sp:
+                tag = r.tag.split("}")[-1]
+                if tag in ("headerReference", "footerReference"):
+                    refs.append((tag, r.get(qn("w:type")), r.get(qn("r:id"))))
+            out.append((
+                round(s.page_width.pt, 1), round(s.page_height.pt, 1),
+                round(s.left_margin.pt, 1), round(s.right_margin.pt, 1),
+                round(s.top_margin.pt, 1), round(s.bottom_margin.pt, 1),
+                sp.find(qn("w:titlePg")) is not None,
+                tuple(sorted(refs)),
+            ))
+        return out
+
+    d_sig, b_sig = sig(d), sig(base_doc)
+    if len(d_sig) < len(b_sig):
+        return False, ("节数 %d < 模板 %d（模板的节被弄丢了）"
+                       % (len(d_sig), len(b_sig)))
+    b_set = set(b_sig)
+    bad = []
+    for i, sg in enumerate(d_sig, 1):
+        if sg not in b_set:
+            bad.append("第%d节的页面设置/页眉与模板任何一节都不一致" % i)
+    if bad:
+        return False, "; ".join(bad[:3])
+    return True, ("节数 %d -> %d（新增的节均照模板复制：纸张/页边距/页眉引用一致）"
+                  % (len(b_sig), len(d_sig)))
+
+
 def main():
     ap = argparse.ArgumentParser(description="交付前客观校验")
     ap.add_argument("docx")
@@ -579,10 +627,20 @@ def main():
 
         bst = docx_stats(args.baseline)
         # 结构类：必须一致
-        for key, label in (("sections", "分节符"),
-                           ("floating_shapes", "浮动文本框"), ("tables", "表格数")):
+        for key, label in (("floating_shapes", "浮动文本框"), ("tables", "表格数")):
             add("%s与原始模板一致" % label, bst[key] == st[key],
                 "%s -> %s" % (bst[key], st[key]))
+        # ★★ 分节符：**不比节数**（2026-12 修）。
+        #   模板的节数是「模板里有几个实验就有几节 + 1 节封面」。
+        #   作业要求「把缺的实验补上、四个实验放一个文档」⇒ **必然**比模板多节。
+        #   原判据 `节数相等` ⇒ 任何「补实验」的交付物都被判 FAIL，
+        #   逼着人把四个实验塞进两节（那才是真破坏）。
+        #   ⇒ 改成判**实质**：
+        #     ① 成品节数 ≥ 模板节数（不能少于模板）
+        #     ② **每一节**的页面设置（纸张/页边距/页眉引用）必须与模板某节一致
+        #        —— 新增的实验节必须是**照模板复制**的，不能自己另起一套版式
+        sec_ok, sec_detail = check_sections_consistent(d, docx.Document(args.baseline))
+        add("分节符与原始模板一致", sec_ok, sec_detail)
         # 分页符：替换模板占位段时会连带删掉段里的分页符 ⇒ **只增不减即可**
         add("分页符不多于原始模板", st["page_breaks"] <= bst["page_breaks"],
             "%s -> %s（替换占位段可能连带删除其分页符，故只增不减）"
