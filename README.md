@@ -55,6 +55,21 @@ git clone https://github.com/JolieWu591/coursework.git <你的 skills 目录>/co
 git clone https://github.com/JolieWu591/pixel-shot.git <你的 skills 目录>/pixel-shot
 ```
 
+### ★ 装完启用 pre-commit 闸门（强烈建议）
+
+仓库自带一道**个人信息闸门**（`tests/check_no_pii.py`）：提交前扫一遍个人信息与密钥，
+红了就**拦下这次提交**。2026-12-11 实测：只靠「手动跑」是不够的 ——
+那次闸门明明报了红（命中真实学号 + 姓名），提交却照样推到了公开仓。
+
+```bash
+cd <你的 skills 目录>/coursework
+git config core.hooksPath .githooks     # 启用（只需做一次）
+```
+
+启用后：**PII 扫描红 ⇒ 提交根本产生不了**。
+（钩子放在仓内 `.githooks/` 而不是 `.git/hooks/`，因为 `.git/hooks/` 不进版本库，
+且在 Windows 上没有可执行位时会被 git **静默跳过**。）
+
 ---
 
 ## 首次使用：建一次档
