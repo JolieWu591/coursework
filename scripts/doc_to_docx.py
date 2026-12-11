@@ -33,6 +33,14 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from docx_fill import docx_stats, resolve_deliver_name, word_doc_stats  # noqa: E402
 
+# ★ 交付名里可能残留的占位词（2026-12 补）
+#   「课程名称」**不在** PLACEHOLDER_KEYS 里（课程名不进档案，每次作业不同），
+#   但模板文件名里往往就写着它（实测本机模板名形如 `学号-姓名-课程名称.doc`）
+#   ⇒ 自动改名后仍留着「课程名称」四个字，而脚本**一声不吭**
+#      ⇒ 交付物名会把「课程名称」原样带上去，被当成最终名交出去。
+#   ⇒ 改名之后必须**回头检查一次**：文件名里还有占位词就明确报出来。
+RESIDUAL_PLACEHOLDERS = ("学号", "姓名", "班级", "专业", "课程名称")
+
 LO_CANDIDATES = [
     r"C:\Program Files\LibreOffice\program\soffice.exe",
     r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
@@ -173,8 +181,17 @@ def main():
         os.remove(final)
     shutil.move(produced, final)
 
+    # ★ 交付名里还残留占位词？（2026-12 补）
+    #   「课程名称」不在 PLACEHOLDER_KEYS 里 ⇒ 自动改名替换不掉它，
+    #   而模板文件名往往就写着它 ⇒ 交付名会带着「课程名称」四个字。
+    #   ⇒ 改名后**回头查一次**，有残留就明确报出来（不自动改课程名 ——
+    #   课程名每次作业不同、不进档案，只提示、不擅自替换）。
+    residual = [w for w in RESIDUAL_PLACEHOLDERS if w in final_name]
+
     result = {"source": src, "output": final, "name": final_name,
               "route": route, "rows": []}
+    if residual:
+        result["residual_placeholders"] = residual
     if not args.no_compare:
         if is_docx:
             rows, dst_stats = compare_same_format(src, final)
@@ -192,6 +209,10 @@ def main():
         else:
             print("路线: .doc → LibreOffice 转换 → 按占位词改名")
         print("产出:", final)
+        if residual:
+            print("\n★ 文件名里还有占位词：%s" % "、".join(residual))
+            print("  → 交付前要改成实际值（课程名每次作业不同、不进档案，"
+                  "所以脚本不自动替换它）")
         if result["rows"]:
             print("\n保真度比对：")
             for r in result["rows"]:
