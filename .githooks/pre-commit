@@ -1,0 +1,37 @@
+#!/bin/sh
+# pre-commit —— **个人信息 / 密钥闸门**
+#
+# ★ 为什么装这个钩子（2026-12-11 实测教训）：
+#   闸门 `tests/check_no_pii.py` 明明报了红（命中真实学号 + 姓名），
+#   但那次提交**照样推到了公开仓** —— 因为闸门是「手动跑」的，
+#   一旦忘了看退出码，隐私就撤不回来了（只能重写历史补救）。
+#   ⇒ 把闸门挂到钩子上：**闸门红 ⇒ 提交根本产生不了**。
+#
+# ★ 用 `core.hooksPath` 而不是直接放 `.git/hooks/`：
+#   `.git/hooks/` 不进版本库 ⇒ clone 下来的人没有这道闸门；
+#   而 `.git/hooks/` 里的脚本在 Windows 上没有可执行位时会被 git **静默跳过**
+#   （实测：这样装的钩子完全不执行，提交照样过 —— 差点又漏一次）。
+#   ⇒ 钩子放**仓内** `.githooks/`，用 `git config core.hooksPath .githooks` 启用：
+#      · 跟着仓走，clone 下来的人也有（只需配一次 config，见 README）
+#      · 内容进版本管理，谁改了什么有据可查
+#
+# 用法：
+#   git config core.hooksPath .githooks      # 启用（clone 后执行一次）
+#   git commit --no-verify                   # 临时跳过（慎用）
+
+if [ -x "$(command -v python3)" ]; then
+    PY=python3
+elif [ -x "$(command -v python)" ]; then
+    PY=python
+else
+    echo "pre-commit: 找不到 python，**跳过 PII 闸门** —— 请手动跑一次 tests/check_no_pii.py"
+    exit 0
+fi
+
+"$PY" tests/check_no_pii.py || {
+    echo ""
+    echo "★ 个人信息/密钥闸门未通过 —— **本次提交已被拦下**。"
+    echo "  按上面提示清掉命中项后再提交。"
+    exit 1
+}
+exit 0
