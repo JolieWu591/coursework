@@ -53,20 +53,45 @@ def _row_cells(row):
 
 
 def check_tables(d, prof):
-    """逐行找标签所在行，把值写进同一行右侧单元格。"""
+    """逐行找标签所在行，把值写进同一行右侧单元格。
+
+    ★ 要核对哪些标签（2026-12 修）：
+      原来只查 `姓名/学号/班级` 三项 ⇒ 封面表里的「**专业**」「**课程名称**」
+      漏填**照样 PASS**（实测：清空「专业」后门禁仍「全部通过」）。
+      而 `docx_fill.PLACEHOLDER_KEYS` 明确含「专业」、填表逻辑也会填它
+      ⇒ 两处口径不一致，门禁漏检。
+      ⇒ 现在核对：
+        · 档案里有值的字段（姓名/学号/班级/专业）→ 值必须**与档案一致**
+        · 档案里没有的（课程名称，每门课不同）→ 值必须**非空**
+    """
     rows = []
-    labels = {"姓名": prof["姓名"], "学号": prof["学号"], "班级": prof["班级"]}
+    # 档案里有值的字段 → 逐字比对
+    rows_labels = {}
+    for k in ("姓名", "学号", "班级", "专业"):
+        v = (prof.get(k) or "").strip()
+        if v:
+            rows_labels[k] = v
+    # 档案里没有的 → 只要求非空
+    for k in ("课程名称",):
+        rows_labels[k] = None
     for ti, t in enumerate(d.tables):
         for row in t.rows:
             cells = _row_cells(row)
             if len(cells) < 2:
                 continue
             head = _norm(cells[0].text).rstrip("：:")
-            if head in labels:
-                val = cells[1].text.strip()
-                rows.append({"table": ti, "label": head, "value": val,
-                             "expect": labels[head],
-                             "ok": _norm(val) == _norm(labels[head])})
+            if head not in rows_labels:
+                continue
+            expect = rows_labels[head]
+            val = cells[1].text.strip()
+            if expect is None:
+                # 无档案值可比 → 只要有内容就算填好
+                ok = bool(val)
+            else:
+                ok = _norm(val) == _norm(expect)
+            rows.append({"table": ti, "label": head, "value": val,
+                         "expect": expect if expect is not None else "（非空即可）",
+                         "ok": ok})
     return rows
 
 
