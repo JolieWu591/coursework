@@ -15,6 +15,14 @@
 为什么不用 Word COM 转换：本机 `Document.SaveAs()` / `SaveAs2()` **无限挂死**（已复现 3 次）。
 LibreOffice headless 是唯一可用路径，**必须带独立 profile**，否则静默无产出、退出码 -1。
 
+★ **转档后按原件还原几何**（2026-12 修）：
+  LibreOffice 转档会改坏封面节的格式（空段字号被撑大、表 tblPr 被钉死、
+  紧邻分节符载体的空段被吃掉）⇒ 只比**数量**的保真闸门抓不到，漂移一路溜到交付物。
+  所以 `.doc` 路线在转档后**以原件为唯一真值还原**（`docx_fill.restore_converted_geometry`），
+  并新增**几何闸门**（Word 只读，`docx_fill.geometry_report`）：逐节段数 / 空段字号 /
+  表列宽与各行 y / 节首末段页码 / 总页数 —— 漂移即 FAIL。
+  `--no-restore` 可关掉还原；`--restore-scope all` 让非封面节也补回被吃掉的空段。
+
 产出：改名后的 `.docx` + 一份保真度比对报告。**源文件不动**。
 """
 import argparse
@@ -31,7 +39,8 @@ import tempfile
 sys.dont_write_bytecode = True
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from docx_fill import docx_stats, resolve_deliver_name, word_doc_stats  # noqa: E402
+from docx_fill import (docx_stats, resolve_deliver_name, word_doc_stats,  # noqa: E402
+                       restore_converted_geometry, geometry_report)
 
 # ★ 交付名里可能残留的占位词（2026-12 补）
 #   「课程名称」**不在** PLACEHOLDER_KEYS 里（课程名不进档案，每次作业不同），
@@ -153,6 +162,10 @@ def main():
     ap.add_argument("--out-dir", default=None, help="输出目录（默认与源同目录）")
     ap.add_argument("--ext", default=".docx", help="交付扩展名，默认 .docx")
     ap.add_argument("--no-compare", action="store_true", help="跳过保真度比对")
+    ap.add_argument("--no-restore", action="store_true",
+                    help="跳过「按原件还原几何」（只转档，不还原）")
+    ap.add_argument("--restore-scope", choices=("cover", "all"), default="cover",
+                    help="补回被转档吃掉的空段的范围：cover=只补封面节（默认），all=每节都补")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
     args = ap.parse_args()
 
@@ -181,6 +194,14 @@ def main():
         os.remove(final)
     shutil.move(produced, final)
 
+    # ★★ 按原件**还原几何**（2026-12 修）：
+    #   转档会改坏封面节的格式（空段字号被撑大、表 tblPr 被钉死、
+    #   紧邻分节符载体的空段被吃掉），而闸门原来只比**数量** ⇒ 漂移一路溜到交付物。
+    #   只有 .doc 路线才需要（.docx 路线没有转换，格式本来就没被改）。
+    restore = None
+    if route == "doc" and not args.no_restore:
+        restore = restore_converted_geometry(src, final, scope=args.restore_scope)
+
     # ★ 交付名里还残留占位词？（2026-12 补）
     #   「课程名称」不在 PLACEHOLDER_KEYS 里 ⇒ 自动改名替换不掉它，
     #   而模板文件名往往就写着它 ⇒ 交付名会带着「课程名称」四个字。
@@ -190,6 +211,8 @@ def main():
 
     result = {"source": src, "output": final, "name": final_name,
               "route": route, "rows": []}
+    if restore is not None:
+        result["restore"] = restore
     if residual:
         result["residual_placeholders"] = residual
     if not args.no_compare:
@@ -197,6 +220,10 @@ def main():
             rows, dst_stats = compare_same_format(src, final)
         else:
             rows, dst_stats = compare(src, final)
+            # ★ 几何闸门（Word 只读）：数量全等也可能几何漂移
+            geo = geometry_report(src, final)
+            result["geometry_available"] = geo["available"]
+            rows = rows + geo["rows"]
         result["rows"] = rows
         result["target_stats"] = dst_stats
 
@@ -207,8 +234,19 @@ def main():
         if is_docx:
             print("路线: 已是 .docx → **跳过转换**，只按占位词改名")
         else:
-            print("路线: .doc → LibreOffice 转换 → 按占位词改名")
+            print("路线: .doc → LibreOffice 转换 → 按原件还原几何 → 按占位词改名")
         print("产出:", final)
+        if restore is not None:
+            if restore.get("skipped"):
+                print("\n★ 还原跳过：%s" % restore["skipped"])
+            else:
+                print("\n按原件还原几何（scope=%s）：" % args.restore_scope)
+                for f in restore["fixes"]:
+                    print("  + " + f)
+                for w in restore["warnings"]:
+                    print("  ! " + w)
+                if not restore["fixes"]:
+                    print("  （无需还原）")
         if residual:
             print("\n★ 文件名里还有占位词：%s" % "、".join(residual))
             print("  → 交付前要改成实际值（课程名每次作业不同、不进档案，"
@@ -220,13 +258,20 @@ def main():
                     print("  ?   %-22s  %s -> %s   %s" %
                           (r["metric"], r["source"], r["target"], r.get("note", "")))
                 else:
+                    mark = "OK " if r["ok"] else ("!! " if r.get("level") == "FAIL"
+                                                  else "?? ")
                     print("  %s  %-22s  %s -> %s%s" %
-                          ("OK " if r["ok"] else "!! ", r["metric"], r["source"], r["target"],
+                          (mark, r["metric"], r["source"], r["target"],
                            "" if r["ok"] else "   << " + r.get("note", "")))
-            bad = [r for r in result["rows"] if r.get("ok") is False]
+            bad = [r for r in result["rows"]
+                   if r.get("ok") is False and r.get("level") == "FAIL"]
+            warn = [r for r in result["rows"]
+                    if r.get("ok") is False and r.get("level") != "FAIL"]
             if bad:
-                print("\n★ 有 %d 项不一致 —— **必须在汇报里点名告诉用户**" % len(bad))
-            else:
+                print("\n★ 有 %d 项**不一致（FAIL）** —— 必须在汇报里点名告诉用户" % len(bad))
+            if warn:
+                print("  另有 %d 项 WARN（非封面节的差值，仅提示）" % len(warn))
+            if not bad and not warn:
                 print("\n全部一致。")
     return 0
 

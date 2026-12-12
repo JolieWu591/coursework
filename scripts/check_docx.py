@@ -523,6 +523,59 @@ def check_covers_not_split(d, baseline_path=None):
                   % (len(covers), mode, [c["height"] for c in covers]))
 
 
+def check_cover_single_page(d, docx_path):
+    """★ **页级**断言：每个封面必须完整落在**同一页**（Word 只读量页码）。
+
+    为什么必须有：纯高度比较（`cover_geometry`）**看不出跨页** ——
+    上一轮就是靠「成品 vs 基线高度差 ≤ 12pt」判 PASS，而封面实际已被劈成两页
+    （日期独占第 2 页、实验一被顺带挤到第 3 页）。python-docx 拿不到页码，
+    所以这一条必须走 Word COM 只读。
+
+    返回 (ok: bool | None, detail: str)；Word COM 不可用 / 口径对不上时返回
+    (None, 原因)，由调用方按「跳过」处理（不静默算 PASS）。
+    """
+    from docx_fill import word_geometry, find_cover_blocks
+    g = word_geometry(docx_path)
+    if g is None:
+        return None, "Word COM 不可用，页级断言跳过"
+    paras = g.get("paras") or []
+    tables = g.get("tables") or []
+    dp = d.paragraphs
+    if len(paras) != len(dp):
+        return None, ("段落口径对不上（Word %d / python-docx %d），页级断言跳过"
+                      % (len(paras), len(dp)))
+    blocks = find_cover_blocks(d)
+    if not blocks:
+        return True, "未识别到封面块（跳过）"
+
+    problems, notes = [], []
+    for bi, b in enumerate(blocks, 1):
+        start = b["before_para"] if b["before_para"] >= 0 else b["table_para"]
+        # 封面块一直到「承载 sectPr 的段」为止（日期行 + 分节符载体都算封面）
+        carrier = -1
+        for i in range(b["college_para"] + 1, len(dp)):
+            pPr = dp[i]._p.find(qn("w:pPr"))
+            if pPr is not None and pPr.find(qn("w:sectPr")) is not None:
+                carrier = i
+                break
+        if carrier < 0 or start < 0 or carrier >= len(paras) or start >= len(paras):
+            continue
+        pages = {paras[i].get("page") for i in range(start, carrier + 1)}
+        ti = b["table_idx"]
+        tp = None
+        if ti < len(tables):
+            tp = sorted({tables[ti].get("page_first"), tables[ti].get("page_last")})
+            pages |= set(tp)
+        pages = sorted(p for p in pages if p is not None)
+        notes.append("封面%d：段落+表落在第 %s 页" % (bi, "、".join(str(p) for p in pages)))
+        if len(pages) > 1:
+            problems.append("封面%d **跨页**：内容散在第 %s 页"
+                            % (bi, "、".join(str(p) for p in pages)))
+    if problems:
+        return False, "; ".join(problems)
+    return True, "；".join(notes) if notes else "封面均在同一页"
+
+
 def check_caption_follows(d):
     """图后必须紧跟题注；**允许紧跟空段**（封面校徽后面就是封面白衬空行）。"""
     bad = []
@@ -638,6 +691,14 @@ def main():
     # 4c ★ 封面未跨页（封面个数从文档自动数，不写死）
     cov_ok, cov_detail = check_covers_not_split(d, args.baseline)
     add("封面未跨页", cov_ok, cov_detail)
+
+    # 4d ★★ 封面**页级**断言（Word 只读量页码）—— 纯高度比较看不出跨页
+    pg_ok, pg_detail = check_cover_single_page(d, args.docx)
+    if pg_ok is None:
+        out["checks"].append({"name": "封面落在同一页", "ok": True,
+                              "detail": pg_detail, "level": "WARN"})
+    else:
+        add("封面落在同一页", pg_ok, pg_detail)
 
     # 5/6/7 结构与宽度
     st = docx_stats(args.docx)

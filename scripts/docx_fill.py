@@ -261,6 +261,731 @@ def word_doc_stats(path, timeout=180):
         return None
 
 
+# --------------------------------------------------------------- Word 只读：正文几何
+#
+# ★ 为什么要它（2026-12 修）：
+#   `.doc → .docx` 转换会**改坏**封面节的格式（实测三处：空段字号被撑大、
+#   表宽被钉死、模板预留的日期空段被吃掉）。光看 XML 很难判断「改坏成什么样」，
+#   而**用 Word 只读量一遍原件的真实几何**，就有了可对照的真值。
+#   ⇒ 转档后按真值还原，转档前用真值设闸门。
+#
+# 口径（务必与 python-docx 侧一致）：
+#   · 只数**表格外**的段落（Word COM: Information(12)=wdWithInTable 判掉表内段）
+#     —— python-docx 的 doc.paragraphs 同样只含表格外段落，两边才能按下标对齐。
+#   · 字号取 Range.Font.Size（磅）；混合字号返回 9999999(wdUndefined) ⇒ 记 None。
+#   · Information(2)=wdActiveEndSectionNumber、Information(3)=wdActiveEndPageNumber、
+#     Information(6)=wdVerticalPositionRelativeToPage。
+_PS1_GEOM = r'''
+$ErrorActionPreference = "Stop"
+$p = $args[0]
+$w = New-Object -ComObject Word.Application
+$w.Visible = $false
+$w.DisplayAlerts = 0
+$doc = $w.Documents.Open($p, $false, $true)
+$strip = '[\r\a\v\f\n\x07\x01]'
+$paras = @()
+$i = 0
+foreach ($pp in $doc.Paragraphs) {
+  $i++
+  $rg = $pp.Range
+  if ($rg.Information(12)) { continue }
+  $tx = ($rg.Text -replace $strip, '')
+  $sz = $rg.Font.Size
+  if ($sz -eq 9999999) { $sz = $null }
+  $draw = $false
+  try { $draw = ($rg.InlineShapes.Count -gt 0) } catch { }
+  $paras += [ordered]@{
+    i = $i; sec = [int]$rg.Information(2); page = [int]$rg.Information(3)
+    y = [double]$rg.Information(6); sz = $sz; draw = $draw; txt = $tx
+  }
+}
+$tables = @()
+$ti = 0
+foreach ($t in $doc.Tables) {
+  $ti++
+  $cw = @()
+  foreach ($c in $t.Columns) { $cw += [double]$c.Width }
+  $ry = @()
+  foreach ($rw in $t.Rows) { $ry += [double]$rw.Cells.Item(1).Range.Information(6) }
+  $nr = $t.Rows.Count
+  $tables += [ordered]@{
+    i = $ti; rows = [int]$nr; cols = [int]$t.Columns.Count
+    pref_type = [int]$t.PreferredWidthType; pref_w = [double]$t.PreferredWidth
+    autofit = [bool]$t.AllowAutoFit; col_w = $cw; row_y = $ry
+    page_first = [int]$t.Rows.Item(1).Cells.Item(1).Range.Information(3)
+    page_last = [int]$t.Rows.Item($nr).Cells.Item(1).Range.Information(3)
+  }
+}
+$out = [ordered]@{ paras = $paras; tables = $tables; pages = [int]$doc.ComputeStatistics(2) }
+$doc.Close(0)
+$w.Quit()
+$out | ConvertTo-Json -Depth 6 -Compress
+'''
+
+
+def word_geometry(path, timeout=300):
+    """用 Word COM **只读**量文档几何：表格外段落（文字/字号/页/纵坐标）+ 表格属性。
+
+    读不出来时返回 None（调用方降级）。
+    """
+    import subprocess
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="docgeom_")
+    ps1 = os.path.join(tmp, "geom.ps1")
+    with open(ps1, "w", encoding="ascii", errors="replace") as f:
+        f.write(_PS1_GEOM)
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
+             "-File", ps1, path],
+            capture_output=True, timeout=timeout)
+        out = (r.stdout or b"").decode("utf-8", "ignore").strip()
+        if not out:
+            return None
+        import json
+        data = json.loads(out[out.index("{"):])
+        # PowerShell 的单元素数组会被序列化成标量 ⇒ 统一补回列表
+        for k in ("paras", "tables"):
+            if not isinstance(data.get(k), list):
+                data[k] = [] if data.get(k) is None else [data[k]]
+        return data
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------- Word 只读：正文 OOXML
+#
+# ★ 用途：转档还原时，需要把**原件里的段落原样**搬到转档产物里
+#   （模板预留的日期空段就是这种段落：它在原件里是一个 22pt 的空段，
+#   转档后被吃掉了 ⇒ 只靠几何数据补不回来，得把原件那段的 XML 搬过来）。
+_PS1_BODYXML = r'''
+$ErrorActionPreference = "Stop"
+$p = $args[0]
+$out = $args[1]
+$w = New-Object -ComObject Word.Application
+$w.Visible = $false
+$w.DisplayAlerts = 0
+$doc = $w.Documents.Open($p, $false, $true)
+[IO.File]::WriteAllText($out, $doc.Content.WordOpenXML, [Text.UTF8Encoding]::new($false))
+$doc.Close(0)
+$w.Quit()
+'''
+
+
+def word_body_xml(path, timeout=300):
+    """用 Word COM **只读**导出文档正文的 OOXML（pkg:package 全文）。
+
+    用来取原件的段落 XML（转档还原时按原件搬段落）。
+    """
+    import subprocess
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="docbody_")
+    ps1 = os.path.join(tmp, "body.ps1")
+    xml_path = os.path.join(tmp, "body.xml")
+    with open(ps1, "w", encoding="ascii", errors="replace") as f:
+        f.write(_PS1_BODYXML)
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
+             "-File", ps1, path, xml_path],
+            capture_output=True, timeout=timeout)
+        if not os.path.exists(xml_path):
+            return None
+        with open(xml_path, "rb") as f:
+            return f.read().decode("utf-8", "ignore")
+    except Exception:
+        return None
+
+
+def body_children_from_wordxml(xml_text):
+    """从 Word 的 WordOpenXML 里取出 body 的**顶层子元素**（lxml 元素列表）。
+
+    Word 导出的是 pkg:package，文档正文在 /word/document.xml 这个 part 里。
+    """
+    if not xml_text:
+        return []
+    from lxml import etree
+    try:
+        root = etree.fromstring(xml_text.encode("utf-8"))
+    except Exception:
+        return []
+    pkg = "{http://schemas.microsoft.com/office/2006/xmlPackage}"
+    doc_el = None
+    for part in root.iter(pkg + "part"):
+        if part.get(pkg + "name") == "/word/document.xml":
+            xd = part.find(pkg + "xmlData")
+            if xd is not None:
+                if len(xd):
+                    doc_el = xd[0]
+                elif (xd.text or "").strip():
+                    doc_el = etree.fromstring(xd.text.encode("utf-8"))
+            break
+    if doc_el is None:
+        return []
+    body = doc_el.find(qn("w:body"))
+    return list(body) if body is not None else []
+
+
+# --------------------------------------------------------------- 转档还原（按原件）
+#
+# ★ 为什么要它（2026-12 修）：
+#   `.doc → .docx`（LibreOffice）会改坏**几何**，而保真闸门原来只比**数量**
+#   （表/图/节/段/字符）⇒ 漂移一路溜到交付物。实测三处：
+#     ① 空段字号被撑大：原件**无显式字号**（继承 10.5pt）→ 转档写成
+#        `<w:sz w:val="120"/>`（60pt）⇒ 其下内容整体下移 63pt；
+#     ② 表 tblPr 被改写：原件 `tblW=auto` → 转档 `tblW=6748 dxa` + `jc` + `tblCellMar`
+#        ⇒ 首列被钉死，「课程名称：」换行 ⇒ 封面表首行 32.25pt 变 63pt；
+#     ③ 紧邻**承载 sectPr 的段之前**的那一段空段被吃掉 ⇒ 模板预留的日期行没了
+#        ⇒ 日期只能写进分节符载体 ⇒ 封面被劈成两页、实验一被挤到第 3 页。
+#   ⇒ 修法 = **还原**（不是重新设计）：以原件为唯一真值，把转档产物还原回原件几何。
+#
+# 口径与边界：
+#   · 原件几何取自 Word 只读导出的 WordOpenXML（与 python-docx 同为 w 命名空间）
+#   · 只动 **空段的显式字号** 与 **表格的 tblPr / 每格 tcW**、**补回被吃掉的空段**
+#     ⇒ 不删段、不改正文文字、不改行距/段距/对齐
+#   · 补回的空段：pPr 从原件**干净克隆**（去掉 sectPr），并补上转档文档的默认段落样式
+#     —— 转档给每个段都写了 `pStyle=Normal`（Normal=10.5pt），原件靠「默认样式」继承；
+#     不补就会掉到 docDefaults 的 12pt（实测 docDefaults sz=24 / Normal sz=21）。
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+# ECMA-376 的子元素顺序 —— 插属性时必须按它来，否则 Word 可能判文档损坏
+_RPR_ORDER = ("rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps",
+              "strike", "dstrike", "outline", "shadow", "emboss", "imprint",
+              "noProof", "snapToGrid", "vanish", "webHidden", "color", "spacing",
+              "w", "kern", "position", "sz", "szCs", "highlight", "u", "effect",
+              "bdr", "shd", "fitText", "vertAlign", "rtl", "cs", "em", "lang",
+              "eastAsianLayout", "specVanish", "oMath", "rPrChange")
+_PPR_ORDER = ("pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr",
+              "widowControl", "numPr", "suppressLineNumbers", "pBdr", "shd",
+              "tabs", "suppressAutoHyphens", "kinsoku", "wordWrap",
+              "overflowPunct", "topLinePunct", "autoSpaceDE", "autoSpaceDN",
+              "bidi", "adjustRightInd", "snapToGrid", "spacing", "ind",
+              "contextualSpacing", "mirrorIndents", "suppressOverlap", "jc",
+              "textDirection", "textAlignment", "textboxTightWrap", "outlineLvl",
+              "divId", "cnfStyle", "rPr", "sectPr", "pPrChange")
+_TCPR_ORDER = ("cnfStyle", "tcW", "gridSpan", "hMerge", "vMerge", "tcBorders",
+               "shd", "noWrap", "tcMar", "textDirection", "tcFitText", "vAlign",
+               "hideMark", "headers", "cellIns", "cellDel", "cellMerge",
+               "tcPrChange")
+_TBLPR_ORDER = ("tblStyle", "tblpPr", "tblOverlap", "bidiVisual",
+                "tblStyleRowBandSize", "tblStyleColBandSize", "tblW", "jc",
+                "tblCellSpacing", "tblInd", "tblBorders", "shd", "tblLayout",
+                "tblCellMar", "tblLook", "tblCaption", "tblDescription",
+                "tblPrChange")
+
+# Word 默认的左右单元格内边距（dxa）—— 原件没写 tblCellMar 时就是它
+_DEFAULT_CELL_MAR_DXA = 108
+
+
+def _insert_ordered(parent, el, order):
+    """按 schema 顺序把 el 插进 parent（找不到顺序名就追加）。"""
+    name = el.tag.split("}")[-1]
+    try:
+        idx = order.index(name)
+    except ValueError:
+        parent.append(el)
+        return
+    for child in parent:
+        cname = child.tag.split("}")[-1]
+        try:
+            cidx = order.index(cname)
+        except ValueError:
+            continue
+        if cidx > idx:
+            child.addprevious(el)
+            return
+    parent.append(el)
+
+
+def _clean_clone(el):
+    """把原件 WordOpenXML 里的元素「干净地」克隆过来。
+
+    原件导出的元素上挂着一大串 xmlns 声明（wpc/cx/cx1/…/pkg），
+    直接 deepcopy 会把它们全带进转档产物 ⇒ 只保留 w 命名空间的标签与属性。
+    """
+    tag = el.tag
+    if not isinstance(tag, str) or not tag.startswith(_W):
+        return None
+    local = tag[len(_W):]
+    new = OxmlElement("w:" + local)
+    for k, v in el.attrib.items():
+        if isinstance(k, str) and k.startswith(_W):
+            new.set(qn("w:" + k[len(_W):]), v)
+    if local == "t":
+        new.text = el.text
+        return new
+    for ch in el:
+        c = _clean_clone(ch)
+        if c is not None:
+            new.append(c)
+    return new
+
+
+def _el_text(el):
+    return "".join(t.text or "" for t in el.iter(qn("w:t")))
+
+
+def _is_empty_para(el):
+    """空段：没有文字、也没有图（表格外的占位空行）。"""
+    if el.tag != qn("w:p"):
+        return False
+    if el.findall(".//" + qn("w:drawing")) or el.findall(".//" + qn("w:pict")):
+        return False
+    return not _el_text(el).strip()
+
+
+def _carries_sectpr(el):
+    if el.tag != qn("w:p"):
+        return False
+    pPr = el.find(qn("w:pPr"))
+    return pPr is not None and pPr.find(qn("w:sectPr")) is not None
+
+
+def _rpr_holders(p_el):
+    """该段所有可能声明字号的位置：段落标记的 rPr + 每个 run 的 rPr。"""
+    out = []
+    pPr = p_el.find(qn("w:pPr"))
+    if pPr is not None:
+        rPr = pPr.find(qn("w:rPr"))
+        if rPr is not None:
+            out.append(rPr)
+    for r in p_el.findall(qn("w:r")):
+        rp = r.find(qn("w:rPr"))
+        if rp is not None:
+            out.append(rp)
+    return out
+
+
+def _declared_sz(p_el):
+    """该段**显式声明**的字号（半磅字符串）；没有显式声明返回 None（= 继承）。"""
+    for rPr in _rpr_holders(p_el):
+        sz = rPr.find(qn("w:sz"))
+        if sz is not None:
+            return sz.get(qn("w:val"))
+    return None
+
+
+def _apply_sz(p_el, half):
+    """把该段所有 rPr 位置的 sz/szCs 统一设成 half；half 为 None ⇒ 全部删掉（回到继承）。"""
+    for rPr in _rpr_holders(p_el):
+        for tag in ("w:sz", "w:szCs"):
+            for old in rPr.findall(qn(tag)):
+                rPr.remove(old)
+        if half is not None:
+            for tag in ("w:sz", "w:szCs"):
+                e = OxmlElement(tag)
+                e.set(qn("w:val"), str(half))
+                _insert_ordered(rPr, e, _RPR_ORDER)
+
+
+def _align_key(el):
+    """对齐用的指纹：段落看文字、载体单独一类、表看表内文字。"""
+    tag = el.tag
+    if tag == qn("w:p"):
+        if _carries_sectpr(el):
+            return ("carrier",)
+        return ("p", " ".join(_el_text(el).split()))
+    if tag == qn("w:tbl"):
+        return ("tbl", " ".join(_el_text(el).split())[:80])
+    if tag == qn("w:sectPr"):
+        return ("sectPr",)
+    return (tag.split("}")[-1],)
+
+
+def _section_index_of(children, idx):
+    """children[idx] 属于第几节（0 起）= 它之前有几个承载 sectPr 的段。"""
+    n = 0
+    for el in children[:idx]:
+        if _carries_sectpr(el):
+            n += 1
+    return n
+
+
+def _default_para_style(doc, c_children):
+    """转档文档里「默认段落样式」的 styleId（补回来的段要靠它继承字号/字体）。"""
+    styles_el = doc.styles.element
+    for s in styles_el.findall(qn("w:style")):
+        if s.get(qn("w:type")) == "paragraph" and \
+                s.get(qn("w:default")) in ("1", "true", "on"):
+            return s.get(qn("w:styleId"))
+    cnt = {}
+    for el in c_children:
+        if el.tag != qn("w:p"):
+            continue
+        pPr = el.find(qn("w:pPr"))
+        if pPr is None:
+            continue
+        pst = pPr.find(qn("w:pStyle"))
+        if pst is not None and pst.get(qn("w:val")):
+            v = pst.get(qn("w:val"))
+            cnt[v] = cnt.get(v, 0) + 1
+    if not cnt:
+        return None
+    return max(cnt.items(), key=lambda kv: kv[1])[0]
+
+
+def _style_ids(doc):
+    out = set()
+    for s in doc.styles.element.findall(qn("w:style")):
+        sid = s.get(qn("w:styleId"))
+        if sid:
+            out.add(sid)
+    return out
+
+
+def _make_restored_para(src_el, default_pstyle, style_ids):
+    """按原件那一段造一个「干净」的段：pPr + run 都克隆，sectPr 不要。"""
+    new = OxmlElement("w:p")
+    src_pPr = src_el.find(qn("w:pPr"))
+    pPr = OxmlElement("w:pPr")
+    if src_pPr is not None:
+        for ch in src_pPr:
+            c = _clean_clone(ch)
+            if c is not None and c.tag != qn("w:sectPr"):
+                pPr.append(c)
+    pst = pPr.find(qn("w:pStyle"))
+    if pst is not None and pst.get(qn("w:val")) not in style_ids:
+        pPr.remove(pst)          # 原件引用的样式转档文档里没有 ⇒ 不带过来
+        pst = None
+    if pst is None and default_pstyle:
+        e = OxmlElement("w:pStyle")
+        e.set(qn("w:val"), default_pstyle)
+        pPr.insert(0, e)
+    if len(pPr):
+        new.append(pPr)
+    for r in src_el.findall(qn("w:r")):
+        c = _clean_clone(r)
+        if c is not None:
+            new.append(c)
+    return new
+
+
+def _text_width_pt(text, size_pt):
+    """粗估文字宽度（pt）：CJK/全角按 1 em，半角按 0.5 em，空格按 0.25 em。
+
+    只用来判断「会不会挤不下」，不需要精确 —— 估偏小的后果是**不触发**垫片（维持现状）。
+    """
+    w = 0.0
+    for ch in text:
+        o = ord(ch)
+        if o == 0x20:
+            w += size_pt * 0.25
+        elif o < 0x2000:
+            w += size_pt * 0.5
+        else:
+            w += size_pt * 1.0
+    return w
+
+
+def _cell_overflow_risk(tbl):
+    """表里有没有「文字 + 默认左右内边距 > 列宽」的单元格。
+
+    ★ 为什么查这个（2026-12 实测）：Word 允许**标点溢出右边界**（CJK punctuation
+      hanging），LibreOffice 不允许。实测本模板首列 80pt、左右内边距各 5.4pt
+      ⇒ 可用 69.2pt，而「课程名称：」@14pt 要 70pt ⇒ Word 压一下就放下（单行），
+      LibreOffice 直接换行 ⇒ 表高翻倍 ⇒ **封面在 PDF 里被劈成两页**
+      （而 Word 侧完全正常，模板自己的 PDF 也这样：8 页 vs Word 7 页）。
+    """
+    mar_pt = 2 * _DEFAULT_CELL_MAR_DXA / 20.0
+    for tr in tbl.findall(qn("w:tr")):
+        for tc in tr.findall(qn("w:tc")):
+            tcPr = tc.find(qn("w:tcPr"))
+            if tcPr is None or tcPr.find(qn("w:gridSpan")) is not None:
+                continue
+            tcW = tcPr.find(qn("w:tcW"))
+            if tcW is None or tcW.get(qn("w:type")) != "dxa":
+                continue
+            try:
+                col_pt = int(tcW.get(qn("w:w")) or 0) / 20.0
+            except (TypeError, ValueError):
+                continue
+            for p in tc.findall(qn("w:p")):
+                txt = "".join(t.text or "" for t in p.iter(qn("w:t")))
+                if not txt.strip():
+                    continue
+                sz = _declared_sz(p)
+                try:
+                    size_pt = int(sz) / 2.0 if sz else 10.5
+                except (TypeError, ValueError):
+                    size_pt = 10.5
+                if _text_width_pt(txt, size_pt) + mar_pt > col_pt:
+                    return True
+    return False
+
+
+def _lo_cellmar_shim(tbl):
+    """把表的**右**单元格内边距显式写成 0（**左内边距原样保留**）。
+
+    实测（变体实验 W1）：这样 PDF 回到 7 页、封面完整一页、标签不再换行，
+    而 **Word 几何逐项不变**（列宽 80/257.4、各行 y 422/453.5/…、总页数 7）。
+    保留左内边距 ⇒ 文字位置不动；只有「右边还能再挤 5.4pt」这一条变了。
+    """
+    tblPr = tbl.find(qn("w:tblPr"))
+    if tblPr is None:
+        return False
+    mar = tblPr.find(qn("w:tblCellMar"))
+    if mar is None:
+        mar = OxmlElement("w:tblCellMar")
+        for tag, val in (("w:top", 0), ("w:left", _DEFAULT_CELL_MAR_DXA),
+                         ("w:bottom", 0), ("w:right", 0)):
+            e = OxmlElement(tag)
+            e.set(qn("w:w"), str(val))
+            e.set(qn("w:type"), "dxa")
+            mar.append(e)
+        _insert_ordered(tblPr, mar, _TBLPR_ORDER)
+        return True
+    r = mar.find(qn("w:right"))
+    if r is None:
+        r = OxmlElement("w:right")
+        mar.append(r)
+    r.set(qn("w:w"), "0")
+    r.set(qn("w:type"), "dxa")
+    return True
+
+
+def _restore_table(o_tbl, c_tbl, style_ids, warns):
+    """表格几何按原件还原：tblPr 逐字 + 每格 tcW 逐字。"""
+    out = []
+    o_pr = o_tbl.find(qn("w:tblPr"))
+    c_pr = c_tbl.find(qn("w:tblPr"))
+    if o_pr is not None:
+        new_pr = OxmlElement("w:tblPr")
+        for ch in o_pr:
+            c = _clean_clone(ch)
+            if c is None:
+                continue
+            if c.tag == qn("w:tblStyle") and c.get(qn("w:val")) not in style_ids:
+                warns.append("原件表引用的样式 %r 在转档文档里不存在，未带过来"
+                             % c.get(qn("w:val")))
+                continue
+            new_pr.append(c)
+        if c_pr is not None:
+            c_tbl.replace(c_pr, new_pr)
+        else:
+            c_tbl.insert(0, new_pr)
+        out.append("表 tblPr 按原件逐字还原（%s）"
+                   % "、".join(e.tag.split("}")[-1] for e in new_pr))
+    o_cells = [tc for tr in o_tbl.findall(qn("w:tr")) for tc in tr.findall(qn("w:tc"))]
+    c_cells = [tc for tr in c_tbl.findall(qn("w:tr")) for tc in tr.findall(qn("w:tc"))]
+    n = 0
+    for oc, cc in zip(o_cells, c_cells):
+        o_tcPr = oc.find(qn("w:tcPr"))
+        o_tcW = o_tcPr.find(qn("w:tcW")) if o_tcPr is not None else None
+        if o_tcW is None:
+            continue
+        c_tcPr = cc.find(qn("w:tcPr"))
+        if c_tcPr is None:
+            c_tcPr = OxmlElement("w:tcPr")
+            cc.insert(0, c_tcPr)
+        c_tcW = c_tcPr.find(qn("w:tcW"))
+        if c_tcW is None:
+            c_tcW = OxmlElement("w:tcW")
+            _insert_ordered(c_tcPr, c_tcW, _TCPR_ORDER)
+        want = (o_tcW.get(qn("w:w")) or "0", o_tcW.get(qn("w:type")) or "auto")
+        have = (c_tcW.get(qn("w:w")) or "0", c_tcW.get(qn("w:type")) or "auto")
+        if have != want:
+            c_tcW.set(qn("w:w"), want[0])
+            c_tcW.set(qn("w:type"), want[1])
+            n += 1
+    if n:
+        out.append("表 %d 个单元格的 tcW 按原件还原" % n)
+    # ★★ LibreOffice 兼容垫片：固定布局 + 有单元格「差一点放不下」时，
+    #   把右内边距写成 0（见 _cell_overflow_risk / _lo_cellmar_shim 的实测说明）。
+    tblPr = c_tbl.find(qn("w:tblPr"))
+    layout = tblPr.find(qn("w:tblLayout")) if tblPr is not None else None
+    if layout is not None and layout.get(qn("w:type")) == "fixed" \
+            and _cell_overflow_risk(c_tbl) and _lo_cellmar_shim(c_tbl):
+        out.append("表右内边距设为 0（LibreOffice 兼容：Word 允许标点溢出右边界、"
+                   "LibreOffice 不允许 ⇒ 否则标签换行、封面在 PDF 里被劈成两页；"
+                   "实测 Word 几何逐项不变）")
+    return out
+
+
+def restore_converted_geometry(orig_path, conv_path, out_path=None, scope="cover"):
+    """把转档产物**还原**回原件的几何。
+
+    scope:
+      "cover" —— 只在**第 1 节**（封面）补回被吃掉的空段（默认）。
+                 其他节被吃的空段只记 WARN —— 补它会改变正文分页。
+      "all"   —— 每一节都补。
+
+    返回 {"applied": bool, "skipped": str|None, "fixes": [...], "warnings": [...],
+          "inserted": int, "output": str}
+    """
+    import difflib
+    fixes, warns = [], []
+    orig_xml = word_body_xml(orig_path)
+    if not orig_xml:
+        return {"applied": False, "skipped": "Word COM 不可用，取不到原件几何",
+                "fixes": [], "warnings": [], "inserted": 0, "output": conv_path}
+    o_children = body_children_from_wordxml(orig_xml)
+    if not o_children:
+        return {"applied": False, "skipped": "原件正文解析失败",
+                "fixes": [], "warnings": [], "inserted": 0, "output": conv_path}
+
+    doc = docx.Document(conv_path)
+    body = doc.element.body
+    c_children = list(body)
+    style_ids = _style_ids(doc)
+    default_pstyle = _default_para_style(doc, c_children)
+
+    o_keys = [_align_key(e) for e in o_children]
+    c_keys = [_align_key(e) for e in c_children]
+    sm = difflib.SequenceMatcher(None, o_keys, c_keys, autojunk=False)
+
+    inserted = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal" or (tag == "replace" and (i2 - i1) == (j2 - j1)):
+            for oi, cj in zip(range(i1, i2), range(j1, j2)):
+                o_el, c_el = o_children[oi], c_children[cj]
+                if _is_empty_para(o_el) and _is_empty_para(c_el):
+                    want, have = _declared_sz(o_el), _declared_sz(c_el)
+                    if want != have:
+                        _apply_sz(c_el, want)
+                        fixes.append("空段字号 %s → %s（原件 body[%d]）"
+                                     % (have or "继承", want or "继承", oi))
+                elif o_el.tag == qn("w:tbl") and c_el.tag == qn("w:tbl"):
+                    fixes.extend(_restore_table(o_el, c_el, style_ids, warns))
+        elif tag == "delete":
+            for oi in range(i1, i2):
+                o_el = o_children[oi]
+                sec = _section_index_of(o_children, oi)
+                if not _is_empty_para(o_el):
+                    warns.append("原件 body[%d]（第%d节）有**非空**内容被转档丢失：%r"
+                                 % (oi, sec + 1, _el_text(o_el)[:30]))
+                    continue
+                if scope != "all" and sec != 0:
+                    warns.append("第%d节 body[%d] 的空段被转档吃掉（本次只还原封面节，"
+                                 "未补 —— 补它会改变正文分页）" % (sec + 1, oi))
+                    continue
+                new = _make_restored_para(o_el, default_pstyle, style_ids)
+                if j1 < len(c_children):
+                    c_children[j1].addprevious(new)
+                else:
+                    last = c_children[-1] if c_children else None
+                    if last is not None and last.tag == qn("w:sectPr"):
+                        last.addprevious(new)
+                    else:
+                        body.append(new)
+                inserted += 1
+                fixes.append("补回被转档吃掉的空段（第%d节，原件 body[%d]，字号 %s）"
+                             % (sec + 1, oi, _declared_sz(o_el) or "继承"))
+        elif tag == "replace":
+            warns.append("原件 body[%d:%d] 与转档 body[%d:%d] 无法逐项对齐，未动"
+                         % (i1, i2, j1, j2))
+        elif tag == "insert":
+            warns.append("转档多出 %d 个元素（body[%d:%d]），原件没有"
+                         % (j2 - j1, j1, j2))
+
+    out = out_path or conv_path
+    doc.save(out)
+    return {"applied": True, "skipped": None, "fixes": fixes,
+            "warnings": warns, "inserted": inserted, "output": out}
+
+
+def _sec_paras(g):
+    """word_geometry 的 paras 按节分组（保序）。"""
+    d = {}
+    for p in g.get("paras") or []:
+        d.setdefault(p.get("sec"), []).append(p)
+    return d
+
+
+def geometry_report(orig_path, conv_path, tol_pt=2.0):
+    """按 Word 只读几何比对**原件 vs 转档产物**（保真闸门的几何项）。
+
+    为什么必须比几何：数量全等也可能几何漂移（实测：封面表首行 32.25pt → 63pt，
+    段数只少 1 而封面已被劈成两页）。
+
+    判据（封面节 = 第 1 节）：
+      · 逐节段落数 —— 第 1 节不同 ⇒ FAIL；其他节不同 ⇒ WARN
+      · 段落数相同的节：逐段比空段字号、节首/节末段页码、节末段 y —— 不同 ⇒ FAIL
+      · 表的列宽与各行起点 y —— 差 > tol_pt ⇒ FAIL
+    返回 {"available": bool, "rows": [{"metric","source","target","ok","level","note"}]}
+    """
+    ga = word_geometry(orig_path)
+    gb = word_geometry(conv_path)
+    rows = []
+    if ga is None or gb is None:
+        rows.append({"metric": "（几何）", "source": "?", "target": "?", "ok": None,
+                     "level": "WARN", "note": "Word COM 不可用，几何闸门跳过"})
+        return {"available": False, "rows": rows}
+
+    a_sec, b_sec = _sec_paras(ga), _sec_paras(gb)
+    pa_pages, pb_pages = ga.get("pages"), gb.get("pages")
+    rows.append({"metric": "Word 总页数", "source": pa_pages, "target": pb_pages,
+                 "ok": pa_pages == pb_pages, "level": "FAIL",
+                 "note": "" if pa_pages == pb_pages else "分页变了（某节被撑开/挤走）"})
+    for sec in sorted(set(a_sec) | set(b_sec)):
+        pa, pb = a_sec.get(sec, []), b_sec.get(sec, [])
+        first = sec == min(a_sec) if a_sec else False
+        label = "第%d节" % (sec or 0)
+        rows.append({
+            "metric": "%s 段落数" % label, "source": len(pa), "target": len(pb),
+            "ok": len(pa) == len(pb),
+            "level": "FAIL" if first else "WARN",
+            "note": "" if len(pa) == len(pb) else
+                    ("封面节段数必须与原件相等" if first else "非封面节，差值仅提示")})
+        if len(pa) != len(pb):
+            # 段数不同 ⇒ 不能逐段配对，但**节末段（分节符载体）两边都在**，
+            # 它的页码照样能比 —— 封面被劈成两页正是靠这一条抓出来的。
+            if pa and pb:
+                rows.append({"metric": "%s 节末段页码" % label,
+                             "source": pa[-1].get("page"), "target": pb[-1].get("page"),
+                             "ok": pa[-1].get("page") == pb[-1].get("page"),
+                             "level": "FAIL" if first else "WARN",
+                             "note": "" if pa[-1].get("page") == pb[-1].get("page")
+                                     else "节末段被挤到别的页"})
+            continue
+        # 空段字号
+        diff = []
+        for i, (x, y) in enumerate(zip(pa, pb)):
+            ex = (not (x.get("txt") or "").strip()) and not x.get("draw")
+            ey = (not (y.get("txt") or "").strip()) and not y.get("draw")
+            if ex and ey and x.get("sz") != y.get("sz"):
+                diff.append((i, x.get("sz"), y.get("sz")))
+        rows.append({"metric": "%s 空段字号" % label,
+                     "source": "%s 段" % sum(1 for x in pa
+                                             if not (x.get("txt") or "").strip()),
+                     "target": "%d 处不同" % len(diff),
+                     "ok": not diff, "level": "FAIL",
+                     "note": "" if not diff else "空段字号漂移 %s" % (diff[:5],)})
+        # 节首/节末页码 + 节末 y
+        for name, ia in (("节首段页码", 0), ("节末段页码", -1)):
+            rows.append({"metric": "%s %s" % (label, name),
+                         "source": pa[ia].get("page"), "target": pb[ia].get("page"),
+                         "ok": pa[ia].get("page") == pb[ia].get("page"),
+                         "level": "FAIL",
+                         "note": "" if pa[ia].get("page") == pb[ia].get("page")
+                                 else "分页漂移（节被挤到别的页）"})
+        ya, yb = pa[-1].get("y"), pb[-1].get("y")
+        ok = (ya is not None and yb is not None and abs(float(ya) - float(yb)) <= tol_pt)
+        rows.append({"metric": "%s 节末段 y" % label, "source": ya, "target": yb,
+                     "ok": ok, "level": "FAIL",
+                     "note": "" if ok else "节末位置漂移 > %gpt" % tol_pt})
+
+    # 表几何
+    ta, tb = ga.get("tables") or [], gb.get("tables") or []
+    if len(ta) != len(tb):
+        rows.append({"metric": "表数", "source": len(ta), "target": len(tb),
+                     "ok": False, "level": "FAIL", "note": "表数变了"})
+    else:
+        for i, (x, y) in enumerate(zip(ta, tb), 1):
+            ca, cb = x.get("col_w") or [], y.get("col_w") or []
+            ok = (len(ca) == len(cb) and
+                  all(abs(float(u) - float(v)) <= tol_pt for u, v in zip(ca, cb)))
+            rows.append({"metric": "表%d 列宽" % i, "source": ca, "target": cb,
+                         "ok": ok, "level": "FAIL",
+                         "note": "" if ok else "列宽漂移 > %gpt" % tol_pt})
+            ra, rb = x.get("row_y") or [], y.get("row_y") or []
+            ok = (len(ra) == len(rb) and
+                  all(abs(float(u) - float(v)) <= tol_pt for u, v in zip(ra, rb)))
+            rows.append({"metric": "表%d 各行 y" % i, "source": ra, "target": rb,
+                         "ok": ok, "level": "FAIL",
+                         "note": "" if ok else "行高/行位置漂移 > %gpt" % tol_pt})
+    return {"available": True, "rows": rows}
+
+
 # --------------------------------------------------------------- 工作区自探索
 
 class Survey(object):
@@ -1618,14 +2343,17 @@ def find_cover_blocks(doc, profile=None):
         #   这时封面块到「学院」段为止。
         if date_para < 0:
             # ★★ 但**空着的日期槽**要算进去（2026-12 修）：
-            #   模板的封面在「学院」下面**预留了一行空的日期位**
-            #   （本模板 = 承载封面节 sectPr 的那一段）。
+            #   模板的封面在「学院」下面**预留了一行空的日期位**。
             #   原来只按日期**文本**找日期段 ⇒ 空槽被漏掉：
             #     · 模板侧封面高度被低估一行的量
             #     · 学生把日期填进去后，成品高度多出这一行
             #   ⇒ 相对比较必然超容差 ⇒ 门禁误报「封面会溢出」。
-            #   判据：**学院段之后、封面节结束之前**的段落若**全是空的**，
-            #   那段区就是预留的日期槽（末尾那段的 sectPr 才是封面节的结束）。
+            #
+            # ★★ 2026-12 再修：**日期槽 = 承载 sectPr 的段之前的那一段空段**。
+            #   模板的封面尾部是「预留日期行 → 空段（承载 sectPr）」两段。
+            #   把日期填进**承载 sectPr 的那段**会同时撑高分节符载体
+            #   ⇒ 封面被劈成两页、分节符跟着跳页 ⇒ 实验一被挤到第 3 页
+            #   （实测：封面日期独占第 2 页）。⇒ 日期槽必须取载体**之前**那段。
             sec_end = -1
             for i in range(college_para + 1, len(paras)):
                 pPr = paras[i]._p.find(qn("w:pPr"))
@@ -1637,7 +2365,13 @@ def find_cover_blocks(doc, profile=None):
                 if all(not paras[i].text.strip()
                        and not paras[i]._p.findall(".//" + qn("w:drawing"))
                        for i in gap):
-                    date_para = sec_end
+                    # 载体之前那段（若存在）才是日期槽；没有预留行才退到载体
+                    slot = sec_end - 1
+                    if slot > college_para and not paras[slot].text.strip() \
+                            and not paras[slot]._p.findall(".//" + qn("w:drawing")):
+                        date_para = slot
+                    else:
+                        date_para = sec_end
             if date_para < 0:
                 date_para = college_para
         # 封面表之前的最后一个非空段落（"实 验 报 告"标题）
@@ -1760,6 +2494,43 @@ def cover_geometry(doc, baseline_doc=None):
             "relative": bool(base_heights)}
 
 
+def _para_font_size_pt(p):
+    """段落**实际**字号（pt）—— 按 Word 的取值顺序取第一个有声明的：
+
+      ① 第一个**显式**声明字号的 run
+      ② **段落标记** `w:pPr/w:rPr/w:sz`（★ 空段的高度就是它决定的）
+      ③ 段落样式的字号
+      ④ 10.5（Normal 默认）
+
+    ★ 2026-12 修：原来只读 `p.runs[0].font.size`，**空段没有 run** ⇒ 回退 10.5pt。
+      实测后果：模板封面预留的日期槽标记声明 22pt，估算却按 10.5pt 算成 12.6pt；
+      学生把日期填进去后有 run 了，估算变 26.4pt ⇒ 同一行**相对差 13.8pt**
+      ⇒ 门禁「封面未跨页」误报溢出（而 Word 只读实测封面完全没变高）。
+    """
+    for r in p.runs:
+        try:
+            if r.font.size is not None:
+                return r.font.size.pt
+        except Exception:
+            pass
+    pPr = p._p.find(qn("w:pPr"))
+    if pPr is not None:
+        rPr = pPr.find(qn("w:rPr"))
+        if rPr is not None:
+            sz = rPr.find(qn("w:sz"))
+            if sz is not None and sz.get(qn("w:val")):
+                try:
+                    return int(sz.get(qn("w:val"))) / 2.0
+                except (TypeError, ValueError):
+                    pass
+    try:
+        if p.style is not None and p.style.font.size is not None:
+            return p.style.font.size.pt
+    except Exception:
+        pass
+    return 10.5
+
+
 def _para_height(p):
     """估算段落高度（pt）：字号 × 行数 + 段前 + 段后。
 
@@ -1775,18 +2546,19 @@ def _para_height(p):
                 img_h = max(img_h, int(ext.get("cy") or 0) / 12700.0)
             except (TypeError, ValueError):
                 pass
-    try:
-        sz = p.runs[0].font.size.pt if p.runs and p.runs[0].font.size else 10.5
-    except Exception:
-        sz = 10.5
+    sz = _para_font_size_pt(p)
     pf = p.paragraph_format
     before = pf.space_before.pt if pf.space_before is not None else 0.0
     after = pf.space_after.pt if pf.space_after is not None else 0.0
     ls = pf.line_spacing
     if isinstance(ls, float) and ls > 0:
         line_h = sz * ls
-    elif ls:
-        line_h = ls
+    elif ls is not None:
+        # ★ Length（EXACTLY / AT_LEAST 规则下 python-docx 返回 Length，不是 float）
+        #   实测：正文里 12 个段落的 line_spacing 是 Length(381000 EMU = 30pt)，
+        #   直接当 pt 用 ⇒ 段落高度算成 381000pt ⇒ 封面高度估算彻底失真。
+        #   ⇒ 取 .pt（Length 自带换算）。
+        line_h = ls.pt
     else:
         line_h = sz * 1.2
     return max(line_h, img_h) + before + after
