@@ -460,8 +460,16 @@ def check_format_preserved(d, baseline_path):
             # ★ 计数按**单元格**算（同一格可能字号与字体都变了），
             #   展示只取前 5 处 —— 否则「5 处」这个数字会随字段数漂移。
             n_cells = len({d[0] for d in diff})
+            kinds = set()
+            for item in diff:
+                for part in (item[1], item[2]):
+                    if isinstance(part, str) and part.startswith("字号"):
+                        kinds.add("字号")
+                    elif isinstance(part, str) and part.startswith("字体"):
+                        kinds.add("字体")
+            kind_txt = "/".join(sorted(kinds)) if kinds else "格式"
             problems.append("显式设了字号的单元格变了 %d 处（%s）-> %s"
-                            % (n_cells, "字号/字体", diff[:5]))
+                            % (n_cells, kind_txt, diff[:5]))
     if problems:
         return False, "; ".join(problems)
     return True, ("SpaceAfter 合计=%s、行距、字体/字号 均与模板一致"
