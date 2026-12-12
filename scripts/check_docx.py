@@ -422,10 +422,16 @@ def check_format_preserved(d, baseline_path):
                 if a != b][:5]
         problems.append("行距规则/值变了 %d 处 -> %s" % (len(diff), diff))
     # ★ 字体/字号：**按同一个单元格位置逐个比**。
-    #   · 模板侧显式设了字号的 ⇒ 交付物必须还是那个字号（变了 = 格式被破坏）
-    #   · 模板侧**没**显式设字号的（None = 继承样式）⇒ 交付物填了字后
-    #     显出字号是**正常填内容**，不算破坏（不拿它比）
-    #   · 空单元格在模板里没有 run，填了字之后才有 —— 同样不算破坏
+    #   · 模板侧**采到了**声明值（不论该格模板里有没有文字）⇒
+    #     交付物必须还是那个字号/字体（变了 = 格式被破坏）
+    #   · 模板侧**完全没**声明（段落标记与所有 run 都无显式 sz/rFonts）⇒
+    #     交付物填了字后显出字号是**正常填内容**，不算破坏（不拿它比）
+    #
+    #   ★ 2026-12 修：旧逻辑是「模板侧这一格没有**有文字的 run** 就整格跳过」，
+    #     而模板封面表的值格正是「空 run、但显式声明了 14pt」⇒ 整格被跳过
+    #     ⇒ 把交付物值格字号漂成 20pt，门禁仍报「与模板一致」（实测漏报）。
+    #     现在模板侧改从**段落标记**也采声明值（见 docx_fill._para_mark_run_props），
+    #     于是这些格参与比对，漂移能被报出来。
     b_fonts = b_sig["fonts"]
     d_fonts = d_sig["fonts"]
     if len(b_fonts) != len(d_fonts):
@@ -433,12 +439,19 @@ def check_format_preserved(d, baseline_path):
     else:
         diff = []
         for i, (b, dd) in enumerate(zip(b_fonts, d_fonts)):
-            if b is None or b[1] is None:
-                continue          # 模板侧没显式设字号 ⇒ 不比
-            if dd is None or dd[1] is None:
+            if b is None:
+                continue          # 模板侧完全没声明 ⇒ 不比
+            b_name, b_sz = b
+            if dd is None:
+                # 模板侧声明了、交付物侧这格整个空了（连文字都没了）⇒ 格式被破坏
                 diff.append((i, b, "None"))
-            elif b != dd:
-                diff.append((i, b, dd))
+                continue
+            dd_name, dd_sz = dd
+            # 逐项比：模板声明了哪一项，交付物那一项就必须一致
+            if b_sz is not None and dd_sz != b_sz:
+                diff.append((i, "字号 %s" % b_sz, "字号 %s" % dd_sz))
+            if b_name is not None and dd_name != b_name:
+                diff.append((i, "字体 %s" % b_name, "字体 %s" % dd_name))
             if len(diff) >= 5:
                 break
         if diff:

@@ -1100,6 +1100,148 @@ def _looks_like_code_line(t):
     return bool(_CODE_LINE_RE.match(s))
 
 
+def _para_mark_run_props(p):
+    """读一个段落**段落标记**（w:pPr/w:rPr）上声明的字体/字号。
+
+    返回 (font_name, size_pt) 或 None（段落标记上什么都没声明）。
+
+    ★ 为什么要它（2026-12 修）：
+      模板里「空着但显式声明了 14pt」的单元格（典型如封面表的值格），
+      字号写在 run **和**段落标记两处。只从有文字的 run 取值 ⇒ 取不到
+      ⇒ 该格被记成「模板侧无声明」⇒ 交付前的格式比对整格跳过 ⇒
+      交付物字号漂了也查不出（实测漏报）。
+      段落标记上的声明就是「这一格填进去的内容**应该**长什么样」。
+    """
+    pPr = p._p.find(qn("w:pPr"))
+    if pPr is None:
+        return None
+    rPr = pPr.find(qn("w:rPr"))
+    if rPr is None:
+        return None
+    sz = None
+    sz_el = rPr.find(qn("w:sz"))
+    if sz_el is not None:
+        val = sz_el.get(qn("w:val"))
+        if val:
+            try:
+                sz = int(val) / 2.0          # 半磅 → 磅
+            except (TypeError, ValueError):
+                sz = None
+    fname = None
+    rf = rPr.find(qn("w:rFonts"))
+    if rf is not None:
+        fname = rf.get(qn("w:ascii")) or rf.get(qn("w:eastAsia"))
+    if sz is None and fname is None:
+        return None
+    return (fname, sz)
+
+
+def _style_chain_props(p):
+    """沿段落样式链（style → base_style → …）取第一个声明的字体/字号。"""
+    name, sz = None, None
+    try:
+        st = p.style
+    except Exception:
+        return (None, None)
+    while st is not None:
+        try:
+            if name is None and st.font.name:
+                name = st.font.name
+            if sz is None and st.font.size:
+                sz = st.font.size.pt
+        except Exception:
+            pass
+        st = st.base_style
+    return (name, sz)
+
+
+def _doc_defaults_props(doc):
+    """styles.xml 的 docDefaults（默认字号/字体）。"""
+    try:
+        styles_el = doc.styles.element
+    except Exception:
+        return (None, None)
+    dd = styles_el.find(qn("w:docDefaults"))
+    if dd is None:
+        return (None, None)
+    rd = dd.find(qn("w:rPrDefault"))
+    if rd is None:
+        return (None, None)
+    rp = rd.find(qn("w:rPr"))
+    if rp is None:
+        return (None, None)
+    sz = None
+    s = rp.find(qn("w:sz"))
+    if s is not None and s.get(qn("w:val")):
+        try:
+            sz = int(s.get(qn("w:val"))) / 2.0
+        except (TypeError, ValueError):
+            sz = None
+    name = None
+    rf = rp.find(qn("w:rFonts"))
+    if rf is not None:
+        name = rf.get(qn("w:ascii")) or rf.get(qn("w:eastAsia"))
+    return (name, sz)
+
+
+def _effective_cell_props(doc, p):
+    """这一格**实际渲染出来**的字体/字号。
+
+    顺序：
+      ① 有文字的 run 上显式声明的值
+      ② 空段：空 run 或**段落标记**上显式声明的值
+         （模板「留空但声明了 14pt」就是靠这里采到的）
+      ③ 段落样式链继承
+      ④ docDefaults
+
+    ★ 比「声明值」而不是「有效值」会误判：交付物把值格填了字、
+      run 上没写字号 ⇒ 它继承 Normal 的 10.5pt，而模板声明的是 14pt
+      ⇒ 两者**渲染结果**不同 ⇒ 必须报出来。
+      反过来，若交付物没写字号但继承下来恰好等于模板声明值 ⇒ 渲染一致 ⇒ 不该报。
+
+    返回 (font_name, size_pt)，两者都取不到时返回 None。
+    """
+    name, sz = None, None
+    text_run = None
+    empty_run = None
+    for r in p.runs:
+        if r.text.strip():
+            text_run = r
+            break
+        if empty_run is None:
+            empty_run = r
+    src = text_run if text_run is not None else empty_run
+    if src is not None:
+        try:
+            name = src.font.name
+            sz = src.font.size.pt if src.font.size else None
+        except Exception:
+            pass
+    if sz is None and text_run is None:
+        # 空段：段落标记上的声明 = 这一格「填进去时应有的格式」
+        mark = _para_mark_run_props(p)
+        if mark:
+            if name is None:
+                name = mark[0]
+            if sz is None:
+                sz = mark[1]
+    if sz is None or name is None:
+        cn, cs = _style_chain_props(p)
+        if name is None:
+            name = cn
+        if sz is None:
+            sz = cs
+    if sz is None or name is None:
+        dn, ds = _doc_defaults_props(doc)
+        if name is None:
+            name = dn
+        if sz is None:
+            sz = ds
+    if sz is None and name is None:
+        return None
+    return (name, sz)
+
+
 def _row_format_signature(doc):
     """把文档里所有表格单元格的**格式特征**取成一个可比较的签名。
 
@@ -1130,19 +1272,19 @@ def _row_format_signature(doc):
                     rule = pf.line_spacing_rule
                     line_spacing.append((str(rule),
                                          round(ls, 2) if isinstance(ls, float) else ls))
-                    # ★ 字体/字号：**只取有文字的 run**。
-                    #   空单元格在模板里没有字号（None），填了字之后才有 14pt ——
-                    #   那不是"格式被破坏"，是正常填内容，不能拿来比对。
-                    sz = None
-                    fname = None
-                    has_text = False
-                    for r in p.runs:
-                        if r.text.strip():
-                            has_text = True
-                            sz = r.font.size.pt if r.font.size else None
-                            fname = r.font.name
-                            break
-                    fonts.append((fname, sz) if has_text else None)
+                    # ★ 字体/字号：取这一格**实际渲染**的值
+                    #   （有文字的 run → 空 run/段落标记的声明 → 样式链 → docDefaults）。
+                    #
+                    # ★ 为什么空段也要采（2026-12 修）：
+                    #   模板封面表的值格是**空 run，但显式声明了 14pt**
+                    #   （w:sz w:val="28"，写在 run 与段落标记两处）。
+                    #   旧实现只从有文字的 run 取值 ⇒ 这些格一律记成 None
+                    #   ⇒ 交付前「格式未被破坏」检查把它们整格跳过
+                    #   ⇒ 把交付物的值格字号漂成 20pt，门禁仍报「与模板一致」（实测漏报）。
+                    #   「模板留空 = 交付物随便填」是错的：
+                    #   模板留空时**声明过的字号就是填入内容应有的字号**。
+                    props = _effective_cell_props(doc, p)
+                    fonts.append(props)
     return {"space_after_sum": round(space_after_sum, 2),
             "line_spacing": line_spacing, "fonts": fonts}
 
