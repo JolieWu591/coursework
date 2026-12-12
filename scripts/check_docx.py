@@ -422,15 +422,15 @@ def check_format_preserved(d, baseline_path):
                 if a != b][:5]
         problems.append("行距规则/值变了 %d 处 -> %s" % (len(diff), diff))
     # ★ 字体/字号：**按同一个单元格位置逐个比**。
-    #   · 模板侧**采到了**声明值（不论该格模板里有没有文字）⇒
-    #     交付物必须还是那个字号/字体（变了 = 格式被破坏）
-    #   · 模板侧**完全没**声明（段落标记与所有 run 都无显式 sz/rFonts）⇒
-    #     交付物填了字后显出字号是**正常填内容**，不算破坏（不拿它比）
+    #   · 模板侧**显式声明**了某一项（run / 段落标记上的 w:sz / w:rFonts）
+    #     ⇒ 交付物那一项必须一致（变了 = 格式被破坏）
+    #   · 模板侧**完全没显式声明** ⇒ 交付物填了字后显出字号是**正常填内容**，
+    #     不拿它比（否则会把「继承来的默认值」当成模板的要求，误报）
     #
     #   ★ 2026-12 修：旧逻辑是「模板侧这一格没有**有文字的 run** 就整格跳过」，
     #     而模板封面表的值格正是「空 run、但显式声明了 14pt」⇒ 整格被跳过
     #     ⇒ 把交付物值格字号漂成 20pt，门禁仍报「与模板一致」（实测漏报）。
-    #     现在模板侧改从**段落标记**也采声明值（见 docx_fill._para_mark_run_props），
+    #     现在模板侧改从**段落标记**也采显式声明（docx_fill._explicit_cell_props），
     #     于是这些格参与比对，漂移能被报出来。
     b_fonts = b_sig["fonts"]
     d_fonts = d_sig["fonts"]
@@ -441,22 +441,27 @@ def check_format_preserved(d, baseline_path):
         for i, (b, dd) in enumerate(zip(b_fonts, d_fonts)):
             if b is None:
                 continue          # 模板侧完全没声明 ⇒ 不比
-            b_name, b_sz = b
-            if dd is None:
-                # 模板侧声明了、交付物侧这格整个空了（连文字都没了）⇒ 格式被破坏
-                diff.append((i, b, "None"))
+            b_expl = b.get("explicit")
+            if b_expl is None:
+                continue          # 模板侧没显式声明（只有继承值）⇒ 不拿来卡交付物
+            d_eff = (dd or {}).get("effective")
+            if d_eff is None:
+                # 模板侧声明了、交付物侧这一格什么值都取不到 ⇒ 判为破坏
+                diff.append((i, b_expl, "None"))
                 continue
-            dd_name, dd_sz = dd
-            # 逐项比：模板声明了哪一项，交付物那一项就必须一致
-            if b_sz is not None and dd_sz != b_sz:
-                diff.append((i, "字号 %s" % b_sz, "字号 %s" % dd_sz))
-            if b_name is not None and dd_name != b_name:
-                diff.append((i, "字体 %s" % b_name, "字体 %s" % dd_name))
-            if len(diff) >= 5:
-                break
+            b_name, b_sz = b_expl
+            d_name, d_sz = d_eff
+            # 逐项比：模板显式声明了哪一项，交付物那一项就必须一致
+            if b_sz is not None and d_sz != b_sz:
+                diff.append((i, "字号 %s" % b_sz, "字号 %s" % d_sz))
+            if b_name is not None and d_name != b_name:
+                diff.append((i, "字体 %s" % b_name, "字体 %s" % d_name))
         if diff:
-            problems.append("显式设了字号的单元格变了 %d 处 -> %s"
-                            % (len(diff), diff))
+            # ★ 计数按**单元格**算（同一格可能字号与字体都变了），
+            #   展示只取前 5 处 —— 否则「5 处」这个数字会随字段数漂移。
+            n_cells = len({d[0] for d in diff})
+            problems.append("显式设了字号的单元格变了 %d 处（%s）-> %s"
+                            % (n_cells, "字号/字体", diff[:5]))
     if problems:
         return False, "; ".join(problems)
     return True, ("SpaceAfter 合计=%s、行距、字体/字号 均与模板一致"

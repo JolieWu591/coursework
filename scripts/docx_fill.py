@@ -1184,6 +1184,52 @@ def _doc_defaults_props(doc):
     return (name, sz)
 
 
+def _explicit_cell_props(p):
+    """这一格**显式声明**的字体/字号（只看本段落自己的声明，不看继承）。
+
+    返回 (font_name, size_pt) 或 None（本段落一个字都没显式声明）。
+
+    ★ 与「有效值」的区别（2026-12 修）：
+      显式声明 = 写在 run / 段落标记上的 w:sz / w:rFonts
+      有效值   = 显式声明优先，否则继承样式链 / docDefaults
+      ⇒ 模板侧**完全没显式声明**的格，只能拿有效值去比 —— 那等于把
+        「继承来的默认值」当成模板的要求，会对**没声明的格**误报。
+    """
+    name = None
+    sz = None
+    # ① 有文字的 run 上的声明（最贴近「这一格长什么样」）
+    for r in p.runs:
+        if r.text.strip():
+            try:
+                name = r.font.name
+                sz = r.font.size.pt if r.font.size else None
+            except Exception:
+                pass
+            break
+    # ② 空段：空 run 上、段落标记上的声明
+    if sz is None or name is None:
+        for r in p.runs:
+            if r.text.strip():
+                break
+            try:
+                if name is None and r.font.name:
+                    name = r.font.name
+                if sz is None and r.font.size:
+                    sz = r.font.size.pt
+            except Exception:
+                pass
+    if sz is None or name is None:
+        mark = _para_mark_run_props(p)
+        if mark:
+            if name is None:
+                name = mark[0]
+            if sz is None:
+                sz = mark[1]
+    if sz is None and name is None:
+        return None
+    return (name, sz)
+
+
 def _effective_cell_props(doc, p):
     """这一格**实际渲染出来**的字体/字号。
 
@@ -1272,8 +1318,11 @@ def _row_format_signature(doc):
                     rule = pf.line_spacing_rule
                     line_spacing.append((str(rule),
                                          round(ls, 2) if isinstance(ls, float) else ls))
-                    # ★ 字体/字号：取这一格**实际渲染**的值
-                    #   （有文字的 run → 空 run/段落标记的声明 → 样式链 → docDefaults）。
+                    # ★ 字体/字号采两套值：
+                    #   explicit = 这一格**自己**声明了什么（run / 段落标记上的 w:sz/w:rFonts）
+                    #             ⇒ 决定「比不比」：模板侧没声明 ⇒ 不拿来卡交付物
+                    #   effective = 这一格**实际渲染**成什么样（声明优先，否则继承样式链/docDefaults）
+                    #             ⇒ 决定「拿什么比」
                     #
                     # ★ 为什么空段也要采（2026-12 修）：
                     #   模板封面表的值格是**空 run，但显式声明了 14pt**
@@ -1283,8 +1332,15 @@ def _row_format_signature(doc):
                     #   ⇒ 把交付物的值格字号漂成 20pt，门禁仍报「与模板一致」（实测漏报）。
                     #   「模板留空 = 交付物随便填」是错的：
                     #   模板留空时**声明过的字号就是填入内容应有的字号**。
-                    props = _effective_cell_props(doc, p)
-                    fonts.append(props)
+                    expl = _explicit_cell_props(p)
+                    eff = _effective_cell_props(doc, p)
+                    if expl is None and eff is None:
+                        fonts.append(None)
+                    else:
+                        fonts.append({
+                            "explicit": expl,       # (name, sz) 或 None —— 模板侧自己的声明
+                            "effective": eff,       # (name, sz) 或 None —— 实际渲染值
+                        })
     return {"space_after_sum": round(space_after_sum, 2),
             "line_spacing": line_spacing, "fonts": fonts}
 

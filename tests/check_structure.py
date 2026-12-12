@@ -66,11 +66,12 @@ def _git(*args):
 
 # ---------------------------------------------------------------- 格式门禁判据自检
 
-def _make_probe_docx(path, value_half_points):
+def _make_probe_docx(path, value_half_points, declare_mark=True):
     """造一张最小的 1x2 表：左格有文字，右格是**值格**。
 
     · value_half_points=None → 右格**留空**（模板的样子：空 run 但显式声明 14pt）
     · 否则 → 右格写上文字，run 上显式声明该字号
+    · declare_mark=False → 值格**什么声明都不写**（纯继承）
     """
     import docx
     from docx.oxml.ns import qn
@@ -97,11 +98,14 @@ def _make_probe_docx(path, value_half_points):
             e = rPr.makeelement(qn(tag), {qn("w:val"): str(half)})
             rPr.append(e)
 
-    # 段落标记先声明 14pt —— 模板的空值格就是这样
-    pPr = p._p.get_or_add_pPr()
-    declare(pPr, 28)
-    r = p.add_run("")
-    declare(r._r, 28)
+    if declare_mark:
+        # 段落标记先声明 14pt —— 模板的空值格就是这样
+        pPr = p._p.get_or_add_pPr()
+        declare(pPr, 28)
+        r = p.add_run("")
+        declare(r._r, 28)
+    else:
+        r = p.add_run("")
     if value_half_points is not None:
         r.text = "取值"
         declare(r._r, value_half_points)
@@ -138,11 +142,12 @@ def check_format_gate_probe():
         tpl = os.path.join(tmp, "tpl.docx")
         _make_probe_docx(tpl, None)          # 模板：值格留空，声明 14pt
 
-        # ① 模板侧必须采到值格的声明值（否则比对无从谈起）
+        # ① 模板侧必须采到值格的**显式声明**（否则比对无从谈起）
         sig = _row_format_signature(docx.Document(tpl))
         got = sig["fonts"][1] if len(sig["fonts"]) > 1 else None
-        check("格式门禁采到模板空值格的声明字号", bool(got) and got[1] == 14.0,
-              ("采到 %s" % (got,)) if got else "值格仍记为 None（门禁会整格跳过）")
+        expl = (got or {}).get("explicit") if isinstance(got, dict) else None
+        check("格式门禁采到模板空值格的显式声明字号", bool(expl) and expl[1] == 14.0,
+              ("采到 %s" % (expl,)) if expl else "值格仍记为无声明（门禁会整格跳过）")
 
         # ② 交付物值格漂成 20pt ⇒ 必须判 FAIL
         bad = os.path.join(tmp, "bad.docx")
@@ -155,6 +160,15 @@ def check_format_gate_probe():
         _make_probe_docx(good, 28)
         ok2, detail2 = check_format_preserved(docx.Document(good), tpl)
         check("格式门禁放行与模板一致的字号", ok2, detail2[:90])
+
+        # ④ ★ 防假红：模板侧**完全没声明**时 ⇒ 必须跳过（不拿继承值卡交付物）。
+        #    否则公开仓的其他使用者会吃到「模板没要求、却报格式被破坏」的假红。
+        tpl_nd = os.path.join(tmp, "tpl_nodec.docx")
+        _make_probe_docx(tpl_nd, None, declare_mark=False)
+        dlv_nd = os.path.join(tmp, "dlv_nodec.docx")
+        _make_probe_docx(dlv_nd, 40, declare_mark=False)
+        ok3, detail3 = check_format_preserved(docx.Document(dlv_nd), tpl_nd)
+        check("模板无声明时门禁不误报", ok3, detail3[:90])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
