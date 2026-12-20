@@ -111,28 +111,30 @@ def _windows_recycle(paths):
         return False, str(e)
 
 
+def _run_trash_cmd(cmd):
+    """执行外部可恢复删除命令并归一化返回 (ok, 输出)。"""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=120)
+        return r.returncode == 0, ((r.stdout or "") + (r.stderr or "")).strip()
+    except Exception as e:
+        return False, str(e)
+
+
 def _trash_channels():
-    """可用的可恢复删除通道 → [(名字, 调用函数)]。"""
+    """可用的可恢复删除通道 → [(名字, 调用函数)]；各通道统一返回 (ok: bool, out: str)。"""
     chans = []
     env = os.environ.get("TRASH_CMD")
     if env:
         chans.append(("TRASH_CMD=%s" % env,
-                      lambda paths, e=env: (
-                          subprocess.run([e, "--"] + paths, capture_output=True,
-                                        text=True, encoding="utf-8",
-                                        errors="replace"),
-                          None)))
+                      lambda paths, e=env: _run_trash_cmd([e, "--"] + paths)))
     for exe in ("trash", "trash-put"):
         p = shutil.which(exe)
         if p:
-            chans.append((exe, lambda paths, pp=p: (
-                subprocess.run([pp] + paths, capture_output=True, text=True,
-                               encoding="utf-8", errors="replace"), None)))
+            chans.append((exe, lambda paths, pp=p: _run_trash_cmd([pp] + paths)))
     gio = shutil.which("gio")
     if gio:
-        chans.append(("gio trash", lambda paths, g=gio: (
-            subprocess.run([g, "trash"] + paths, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace"), None)))
+        chans.append(("gio trash", lambda paths, g=gio: _run_trash_cmd([g, "trash"] + paths)))
     if os.name == "nt":
         chans.append(("Windows 回收站", _windows_recycle))
     return chans
@@ -162,15 +164,10 @@ def cmd_apply(args):
     last = ""
     for name, fn in chans:
         try:
-            r, _ = fn(targets)
+            ok, out = fn(targets)
         except Exception as e:
             last = "%s: %s" % (name, e)
             continue
-        if r is None:
-            ok = r.returncode == 0
-            out = ((r.stdout or "") + (r.stderr or "")).strip()
-        else:
-            ok, out = r
         if out:
             print(out)
         if ok:
@@ -183,7 +180,7 @@ def cmd_apply(args):
                                       ("，%d 项本就不存在" % len(missing)) if missing else ""))
             print("清单文件：%s" % manifest_path(args.workspace))
             return 0
-        last = "%s 失败（退出码 %s）" % (name, getattr(r, "returncode", "?"))
+        last = "%s 失败%s" % (name, ("（%s）" % out) if out else "")
     print("★ 所有可恢复删除通道都失败：%s" % last)
     print("  ⇒ **没有删除任何东西**，清单保持 kept，可重试。")
     return 1
